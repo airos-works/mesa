@@ -146,6 +146,10 @@ elif with_platform_haiku
     files_egl += files('drivers/haiku/egl_haiku_agx_present.c')
     deps_for_egl += idep_nir
   endif
+  if with_platform_wayland
+    # _eglGetNativePlatform() recognises Wayland displays
+    deps_for_egl += dep_wayland_client
+  endif
 
   incs_for_egl += [inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_gallium_winsys, inc_gallium_winsys_sw]
   incs_for_egl += [inc_mesa]

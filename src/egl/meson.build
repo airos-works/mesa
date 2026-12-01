@@ -158,9 +158,11 @@ elif with_platform_haiku
     link_for_egl += [libgalliumvl]
     deps_for_egl += [dep_libdrm]
   endif
-  if with_gallium_radeonsi
-    # Summit's present into the screen (haiku_drm_present.h)
+  if with_gallium_radeonsi or with_gallium_iris
+    # frames straight into the screen (haiku_drm_present.h)
     files_egl += files('drivers/haiku/haiku_drm_present.c')
+  endif
+  if with_gallium_radeonsi
     deps_for_egl += [driver_radeonsi]
   endif
   if with_gallium_nouveau

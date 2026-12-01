@@ -67,6 +67,11 @@ extern "C" {
 #include "radeonsi/si_public.h"
 }
 #endif
+#if defined(GALLIUM_RADEONSI) || defined(GALLIUM_IRIS)
+/* Gallium drivers whose frames can also go straight into the screen's frame
+ * buffer (haiku_drm_present.h): radeonsi on amdgpu_drm, iris on i915_drm */
+#define HAIKU_DRM_PRESENT 1
+#endif
 #ifdef GALLIUM_NOUVEAU
 extern "C" {
 #include "nouveau/drm/nouveau_drm_public.h"
@@ -80,11 +85,11 @@ extern "C" {
 #ifdef GALLIUM_ZINK
 #include "zink/zink_haiku_present.h"
 #endif
-#ifdef GALLIUM_RADEONSI
+#ifdef HAIKU_DRM_PRESENT
 #include "haiku_drm_present.h"
 #include "haiku_glview_present.h"
 #endif
-#if defined(GALLIUM_ZINK) || defined(GALLIUM_RADEONSI)
+#if defined(GALLIUM_ZINK) || defined(HAIKU_DRM_PRESENT)
 #include "main/mtypes.h"
 #endif
 
@@ -109,8 +114,8 @@ _EGL_DRIVER_STANDARD_TYPECASTS(haiku_egl)
 struct haiku_egl_display {
    int ref_count;
    bool native_csf;
-   /* radeonsi on amdgpu_drm: frames can also go straight into the screen
-    * (haiku_drm_present.h) */
+   /* radeonsi on amdgpu_drm, iris on i915_drm: frames can also go straight
+    * into the screen (haiku_drm_present.h) */
    bool drm_present;
    /* Zink over the software winsys: its flush_frontbuffer() shows only Kopper
     * swap chains, which Haiku has none of, so window surfaces are presented by
@@ -156,7 +161,7 @@ wait_for_retrace(void)
    BScreen(B_MAIN_SCREEN_ID).WaitForRetrace(kRetraceTimeout);
 }
 
-#ifdef GALLIUM_RADEONSI
+#ifdef HAIKU_DRM_PRESENT
 /* libGL's side of haiku_glview_present.h, when it has one. */
 static const struct haiku_glview_api *
 glview_api(void)
@@ -310,8 +315,8 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
  * and later) through i915_drm with iris. On the render node
  * MESA_HAIKU_DRM_DEVICE names, or else on the first one of a GPU there is a
  * driver for; the kernel driver's name picks the Gallium driver. Frames are
- * presented by copying them into the window's bitmap, radeonsi's also
- * straight into the screen (*drm_present).
+ * presented by copying them into the window's bitmap, radeonsi's and
+ * iris's also straight into the screen (*drm_present).
  */
 static bool
 haiku_drm_vendor_supported(uint16_t vendor)
@@ -371,8 +376,10 @@ haiku_drm_screen_create(bool *drm_present)
          screen = nouveau_drm_screen_create(fd);
 #endif
 #ifdef GALLIUM_IRIS
-      if (strcmp(version->name, "i915") == 0)
+      if (strcmp(version->name, "i915") == 0) {
          screen = iris_haiku_screen_create(fd);
+         *drm_present = screen != NULL;
+      }
 #endif
       if (screen == NULL && getenv("HGL_TRACE") != NULL) {
          fprintf(stderr, "egl_haiku: no Gallium screen on %s (DRM driver "
@@ -426,8 +433,8 @@ haiku_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
    mtx_init(&wgl_surf->present_lock, mtx_plain);
    if (hgl_dpy->native_csf || hgl_dpy->zink)
       wgl_surf->fb->present = haiku_present_texture;
-#ifdef GALLIUM_RADEONSI
-   /* radeonsi on amdgpu_drm can copy into the screen's frame buffer */
+#ifdef HAIKU_DRM_PRESENT
+   /* radeonsi and iris can copy into the screen's frame buffer */
    if (hgl_dpy->drm_present && glview_api() != NULL
        && getenv("HGL_NO_DIRECT_PRESENT") == NULL) {
       wgl_surf->glview = glview_api()->attach(native_window, wgl_surf,
@@ -511,7 +518,7 @@ haiku_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
       // Unset bitmap to release ownership. Bitmap will be deleted later
       // when destroying framebuffer.
       BitmapHook *bitmapHook = (BitmapHook*)hgl_surf->fb->winsysContext;
-#ifdef GALLIUM_RADEONSI
+#ifdef HAIKU_DRM_PRESENT
       if (hgl_surf->glview) {
          /* nothing more for the view, and its copies done */
          glview_api()->detach(bitmapHook);
@@ -608,7 +615,7 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
    if (backBuffer != NULL) {
       mtx_lock(&hgl_surf->present_lock);
       bool direct = false;
-#ifdef GALLIUM_RADEONSI
+#ifdef HAIKU_DRM_PRESENT
       /* A view in a direct window: the frame goes straight into the
        * screen's frame buffer, copied by the GPU, and nothing is read back
        * or copied by the processor. libGL waits for the blank first when
@@ -760,7 +767,7 @@ haiku_display_destroy(_EGLDisplay *disp)
 #ifdef GALLIUM_ZINK
    zink_haiku_present_release(screen);
 #endif
-#ifdef GALLIUM_RADEONSI
+#ifdef HAIKU_DRM_PRESENT
    haiku_drm_present_release(screen);
 #endif
    hgl_destroy_display(hgl_dpy->disp);
@@ -1123,7 +1130,7 @@ extern "C" const _EGLDriver _eglDriver = {
 };
 
 
-#if defined(GALLIUM_ZINK) || defined(GALLIUM_RADEONSI)
+#if defined(GALLIUM_ZINK) || defined(HAIKU_DRM_PRESENT)
 /* Summit's web process composites each page into a framebuffer object and
  * hands the result to the window system. With a direct window on the screen
  * it can be copied there by the GPU instead of being read back: see
@@ -1145,14 +1152,16 @@ summit_haiku_present_framebuffer(unsigned framebuffer,
    const char *name = screen != NULL && screen->get_name != NULL
       ? screen->get_name(screen) : NULL;
    bool zink = name != NULL && strncmp(name, "zink", 4) == 0;
-   bool radeonsi = name != NULL && strstr(name, "radeonsi") != NULL;
+   /* radeonsi's screens say "radeonsi", iris's "Intel" */
+   bool drm = name != NULL && (strstr(name, "radeonsi") != NULL
+                               || strstr(name, "Intel") != NULL);
 #ifndef GALLIUM_ZINK
    zink = false;
 #endif
-#ifndef GALLIUM_RADEONSI
-   radeonsi = false;
+#ifndef HAIKU_DRM_PRESENT
+   drm = false;
 #endif
-   if (!zink && !radeonsi)
+   if (!zink && !drm)
       return -10;
 
    /* The framebuffer object is the one bound for drawing, as it is when a
@@ -1168,8 +1177,8 @@ summit_haiku_present_framebuffer(unsigned framebuffer,
    if (zink)
       return zink_haiku_present(st->pipe, rb->texture, present);
 #endif
-#ifdef GALLIUM_RADEONSI
-   if (radeonsi)
+#ifdef HAIKU_DRM_PRESENT
+   if (drm)
       return haiku_drm_present(st->pipe, rb->texture, present);
 #endif
    return -10;
@@ -1181,7 +1190,7 @@ summit_haiku_present_wait_idle(void)
 #ifdef GALLIUM_ZINK
    zink_haiku_present_wait_idle();
 #endif
-#ifdef GALLIUM_RADEONSI
+#ifdef HAIKU_DRM_PRESENT
    haiku_drm_present_wait_idle();
 #endif
 }
@@ -1192,7 +1201,7 @@ summit_haiku_present_release(void)
 #ifdef GALLIUM_ZINK
    zink_haiku_present_release(NULL);
 #endif
-#ifdef GALLIUM_RADEONSI
+#ifdef HAIKU_DRM_PRESENT
    haiku_drm_present_release(NULL);
 #endif
 }

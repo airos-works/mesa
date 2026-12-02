@@ -271,6 +271,57 @@ agx_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
    }
 }
 
+#ifdef __HAIKU__
+/* air/OS: the boot frame buffer as a buffer object of this device
+ * (APPLE_AGX_HAIKU_NR_FRAME_BUFFER), bound for reading and writing; info
+ * says where the pixels are in it. Not cached and never CPU mapped: freed,
+ * its handle is closed. */
+struct agx_bo *
+agx_bo_import_haiku_frame_buffer(struct agx_device *dev,
+                                 struct apple_agx_haiku_frame_buffer *info)
+{
+   if (dev->is_virtio)
+      return NULL;
+   memset(info, 0, sizeof(*info));
+   if (ioctl(dev->fd, APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_FRAME_BUFFER),
+             info, sizeof(*info)) < 0)
+      return NULL;
+   if (info->size == 0 || (info->size & (AIL_PAGESIZE - 1)) != 0) {
+      struct drm_gem_close args = {.handle = info->handle};
+      drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &args);
+      return NULL;
+   }
+
+   pthread_mutex_lock(&dev->bo_map_lock);
+   struct agx_bo *bo = agx_lookup_bo(dev, info->handle);
+   dev->max_handle = MAX2(dev->max_handle, info->handle);
+   assert(bo->size == 0 && "a new handle");
+   bo->dev = dev;
+   bo->size = info->size;
+   bo->align = AIL_PAGESIZE;
+   bo->flags = AGX_BO_HAIKU_FOREIGN;
+   bo->handle = info->handle;
+   bo->uapi_handle = info->handle;
+   bo->prime_fd = -1;
+   bo->label = "Frame buffer";
+   p_atomic_set(&bo->refcnt, 1);
+   bo->va = agx_va_alloc(dev, bo->size, bo->align, 0, 0);
+   if (bo->va == NULL ||
+       agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0,
+                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE) != 0) {
+      if (bo->va != NULL)
+         agx_va_free(dev, bo->va, false);
+      struct drm_gem_close args = {.handle = info->handle};
+      memset(bo, 0, sizeof(*bo));
+      drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &args);
+      pthread_mutex_unlock(&dev->bo_map_lock);
+      return NULL;
+   }
+   pthread_mutex_unlock(&dev->bo_map_lock);
+   return bo;
+}
+#endif
+
 struct agx_bo *
 agx_bo_import(struct agx_device *dev, int fd)
 {

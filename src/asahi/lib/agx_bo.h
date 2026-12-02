@@ -37,6 +37,11 @@ enum agx_bo_flags {
    /* BO is read-only from the GPU side
     */
    AGX_BO_READONLY = 1 << 5,
+
+   /* air/OS: memory that is not the driver's (the boot frame buffer,
+    * agx_bo_import_haiku_frame_buffer()): never cached, never CPU mapped
+    */
+   AGX_BO_HAIKU_FOREIGN = 1 << 6,
 };
 
 enum agx_va_flags {
@@ -131,6 +136,12 @@ struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
 void agx_bo_reference(struct agx_bo *bo);
 void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
 struct agx_bo *agx_bo_import(struct agx_device *dev, int fd);
+#ifdef __HAIKU__
+struct apple_agx_haiku_frame_buffer;
+struct agx_bo *
+agx_bo_import_haiku_frame_buffer(struct agx_device *dev,
+                                 struct apple_agx_haiku_frame_buffer *info);
+#endif
 int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
 void agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
 

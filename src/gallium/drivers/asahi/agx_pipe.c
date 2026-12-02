@@ -597,6 +597,61 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    return &nresource->base;
 }
 
+#ifdef __HAIKU__
+/* air/OS: the boot frame buffer as a buffer (PIPE_BUFFER) for shader stores,
+ * the GPU's way into the screen (egl_haiku_agx_present.c); info says where
+ * its pixels are. NULL where the kernel driver does not hand it out. */
+struct pipe_resource *
+agx_haiku_frame_buffer_create(struct pipe_screen *pscreen,
+                              struct apple_agx_haiku_frame_buffer *info)
+{
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_bo *bo = agx_bo_import_haiku_frame_buffer(dev, info);
+   if (bo == NULL)
+      return NULL;
+   if (bo->size >= (1ull << 32)) {
+      agx_bo_unreference(dev, bo);
+      return NULL;
+   }
+
+   struct agx_resource *rsc = CALLOC_STRUCT(agx_resource);
+   if (rsc == NULL) {
+      agx_bo_unreference(dev, bo);
+      return NULL;
+   }
+   struct pipe_resource *prsc = &rsc->base;
+   prsc->target = PIPE_BUFFER;
+   prsc->format = PIPE_FORMAT_R8_UINT;
+   prsc->width0 = bo->size;
+   prsc->height0 = 1;
+   prsc->depth0 = 1;
+   prsc->array_size = 1;
+   prsc->bind = PIPE_BIND_SHADER_BUFFER;
+   prsc->usage = PIPE_USAGE_DEFAULT;
+   prsc->screen = pscreen;
+   pipe_reference_init(&prsc->reference, 1);
+   rsc->modifier = DRM_FORMAT_MOD_LINEAR;
+   rsc->bo = bo;
+   agx_resource_setup(dev, rsc);
+   ail_make_miptree(&rsc->layout);
+   util_range_init(&rsc->valid_buffer_range);
+   util_range_add(prsc, &rsc->valid_buffer_range, 0, bo->size);
+   return prsc;
+}
+
+/* air/OS: the processor's address of a buffer of this screen's for as long
+ * as the buffer lives, without a transfer (and so without a context): for a
+ * staging buffer a helper thread reads once the GPU is done with it. */
+void *
+agx_haiku_resource_cpu_map(struct pipe_resource *prsc)
+{
+   struct agx_resource *rsrc = agx_resource(prsc);
+   if (rsrc->bo == NULL || (rsrc->bo->flags & AGX_BO_HAIKU_FOREIGN))
+      return NULL;
+   return agx_bo_map(rsrc->bo);
+}
+#endif
+
 static struct pipe_resource *
 agx_resource_create(struct pipe_screen *screen,
                     const struct pipe_resource *templ)

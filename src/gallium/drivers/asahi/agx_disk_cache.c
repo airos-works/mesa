@@ -208,12 +208,24 @@ agx_disk_cache_init(struct agx_screen *screen)
 
    const char *renderer = screen->pscreen.get_name(&screen->pscreen);
 
+#ifdef __HAIKU__
+   /* Haiku has dladdr(), but not dl_iterate_phdr(): the library's file
+    * (its time stamp) identifies the build instead of its build ID note, as
+    * the air/OS V3D and Panfrost builds do. */
+   struct mesa_sha1 ctx;
+   uint8_t id_sha1[20];
+   _mesa_sha1_init(&ctx);
+   if (!disk_cache_get_function_identifier(agx_disk_cache_init, &ctx))
+      return;
+   _mesa_sha1_final(&ctx, id_sha1);
+#else
    const struct build_id_note *note =
       build_id_find_nhdr_for_addr(agx_disk_cache_init);
    assert(note && build_id_length(note) == 20);
 
    const uint8_t *id_sha1 = build_id_data(note);
    assert(id_sha1);
+#endif
 
    char timestamp[41];
    _mesa_sha1_format(timestamp, id_sha1);

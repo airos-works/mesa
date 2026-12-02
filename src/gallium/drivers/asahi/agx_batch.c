@@ -702,7 +702,14 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    AGX_BATCH_FOREACH_BO_HANDLE(batch, handle) {
       struct agx_bo *bo = agx_lookup_bo(dev, handle);
 
+#ifdef __HAIKU__
+      /* air/OS: no sync files and no buffers shared with other processes:
+       * a shared BO (the timestamp buffer) is synchronised as any other
+       * within the process, by its writer's sync object (below). */
+      if (false) {
+#else
       if (bo->flags & AGX_BO_SHARED) {
+#endif
          batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64, bo->va->addr);
 
          /* Get a sync file fd from the buffer */
@@ -898,8 +905,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (ret == ENODEV)
       abort();
 
-   /* Now stash our batch fence into any shared BOs. */
-   if (shared_bo_count) {
+   /* Now stash our batch fence into any shared BOs. (Inter-context waits
+    * leave NULL entries: nothing to stash, and on air/OS no sync file to
+    * stash it in.) */
+   bool any_shared_bo = false;
+   for (unsigned i = 0; i < shared_bo_count; i++)
+      any_shared_bo |= shared_bos[i] != NULL;
+   if (any_shared_bo) {
       /* Convert our handle to a sync file */
       int out_sync_fd = -1;
       int ret = drmSyncobjExportSyncFile(dev->fd, batch->syncobj, &out_sync_fd);

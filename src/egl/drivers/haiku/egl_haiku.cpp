@@ -539,11 +539,17 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
             direct = result == 0;
             api->presented(window, direct ? HAIKU_GLVIEW_PRESENTED_ASYNC
                                           : HAIKU_GLVIEW_NOT_PRESENTED);
-            if (direct) {
+            static const bool throttle_on_copy =
+               getenv("HAIKU_AGX_PRESENT_THROTTLE") == NULL
+               || strcmp(getenv("HAIKU_AGX_PRESENT_THROTTLE"), "0") != 0;
+            if (direct && throttle_on_copy) {
                screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
                hgl_surf->throttle_fence = copied;
-               hgl_surf->direct_frames++;
+            } else if (copied != NULL) {
+               screen->fence_reference(screen, &copied, NULL);
             }
+            if (direct)
+               hgl_surf->direct_frames++;
             static int said = 1;
             if (result != said && glview_trace()) {
                fprintf(stderr, "egl_haiku: present into the screen: %d "

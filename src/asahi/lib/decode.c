@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+#ifdef __HAIKU__
+/* __u64 is uint64_t (unsigned long) on Haiku, unsigned long long on Linux:
+ * the same 64 bits for the "%llx" below */
+#pragma GCC diagnostic warning "-Wformat"
+#endif
 #include <ctype.h>
 #include <memory.h>
 #include <stdarg.h>
@@ -1069,7 +1074,7 @@ libagxdecode_writer(void *cookie, const char *buffer, size_t size)
    return lib_config.stream_write(buffer, size);
 }
 
-#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID
+#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID && !DETECT_OS_HAIKU
 static cookie_io_functions_t funcs = {.write = libagxdecode_writer};
 #endif
 
@@ -1078,7 +1083,7 @@ static decoder_params lib_params;
 void
 libagxdecode_init(struct libagxdecode_config *config)
 {
-#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID
+#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID && !DETECT_OS_HAIKU
    lib_config = *config;
    agxdecode_dump_stream = fopencookie(NULL, "w", funcs);
 

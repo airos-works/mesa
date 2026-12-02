@@ -55,6 +55,12 @@
 #ifdef GALLIUM_PANFROST
 #include "panfrost/pan_public.h"
 #endif
+#ifdef GALLIUM_ASAHI
+extern "C" {
+#include "asahi/drm/asahi_drm_public.h"
+}
+#include <fcntl.h>
+#endif
 
 #include <Bitmap.h>
 
@@ -440,6 +446,30 @@ haiku_display_destroy(_EGLDisplay *disp)
    disp->DriverData = NULL;
 }
 
+#ifdef GALLIUM_ASAHI
+/* The apple_agx driver publishes its device here. */
+static const char kHaikuDefaultAgxDevice[] = "/dev/graphics/apple_agx/0";
+
+static struct pipe_screen *
+haiku_asahi_screen_create(_EGLDisplay *disp)
+{
+   if (disp->Options.ForceSoftware)
+      return NULL;
+   const char *device = getenv("HAIKU_AGX_DEVICE");
+   if (device == NULL || *device == '\0')
+      device = kHaikuDefaultAgxDevice;
+   if (strcmp(device, "none") == 0 || access(device, R_OK | W_OK) != 0)
+      return NULL;
+   int fd = open(device, O_RDWR | O_CLOEXEC);
+   if (fd < 0)
+      return NULL;
+   /* the winsys keeps a duplicate of the descriptor */
+   struct pipe_screen *screen = asahi_drm_screen_create(fd, NULL);
+   close(fd);
+   return screen;
+}
+#endif
+
 static EGLBoolean
 haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
 {
@@ -454,33 +484,45 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
    disp->DriverData = (void *)hgl_dpy;
 
    struct pipe_screen *screen = NULL;
-#ifdef GALLIUM_PANFROST
-   const char *device = getenv("HAIKU_CSF_DEVICE");
-   bool explicit_device = device != NULL && *device != '\0';
-   if (!explicit_device && !disp->Options.ForceSoftware
-       && access(kHaikuDefaultCsfDevice, R_OK | W_OK) == 0) {
-      /* System default: the Mali CSF device whenever the driver published it. */
-      device = kHaikuDefaultCsfDevice;
-   }
-   if (device != NULL && *device != '\0') {
+#ifdef GALLIUM_ASAHI
+   /* Apple's M1 GPU (apple_agx): whenever its driver publishes the device
+    * and the firmware runs; HAIKU_AGX_DEVICE names another device, or
+    * "none" for software. A device that does not come up (the driver
+    * switched off, the firmware crashed) leaves software rendering. */
+   screen = haiku_asahi_screen_create(disp);
+   if (screen)
       hgl_dpy->native_csf = true;
-      /* An explicit native device must never become a software fallback. */
-      if (!disp->Options.ForceSoftware)
-         screen = panfrost_haiku_screen_create(device);
-      if (screen == NULL && !explicit_device) {
-         /* The default device did not come up: software, as without a device. */
-         hgl_dpy->native_csf = false;
-         device = NULL;
-      }
-   }
-   if (device == NULL || *device == '\0')
+   if (!screen)
 #endif
    {
-      struct sw_winsys *winsys = hgl_create_sw_winsys();
-      if (winsys) {
-         screen = sw_screen_create(winsys);
-         if (!screen)
-            winsys->destroy(winsys);
+#ifdef GALLIUM_PANFROST
+      const char *device = getenv("HAIKU_CSF_DEVICE");
+      bool explicit_device = device != NULL && *device != '\0';
+      if (!explicit_device && !disp->Options.ForceSoftware
+          && access(kHaikuDefaultCsfDevice, R_OK | W_OK) == 0) {
+         /* System default: the Mali CSF device whenever the driver published it. */
+         device = kHaikuDefaultCsfDevice;
+      }
+      if (device != NULL && *device != '\0') {
+         hgl_dpy->native_csf = true;
+         /* An explicit native device must never become a software fallback. */
+         if (!disp->Options.ForceSoftware)
+            screen = panfrost_haiku_screen_create(device);
+         if (screen == NULL && !explicit_device) {
+            /* The default device did not come up: software, as without a device. */
+            hgl_dpy->native_csf = false;
+            device = NULL;
+         }
+      }
+      if (device == NULL || *device == '\0')
+#endif
+      {
+         struct sw_winsys *winsys = hgl_create_sw_winsys();
+         if (winsys) {
+            screen = sw_screen_create(winsys);
+            if (!screen)
+               winsys->destroy(winsys);
+         }
       }
    }
    if (!screen) {

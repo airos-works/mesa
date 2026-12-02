@@ -86,8 +86,14 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
 {
    const uint64_t handle = bo->handle;
 
+#ifdef __HAIKU__
+   /* a clone of the driver's area (haiku_agx_map_bo()) */
+   if (bo->_map)
+      haiku_agx_unmap_bo(bo->_map);
+#else
    if (bo->_map)
       munmap(bo->_map, bo->size);
+#endif
 
    /* Free the VA. No need to unmap the BO or unbind the VA, as the kernel will
     * take care of that when we close it.
@@ -235,6 +241,17 @@ agx_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
    struct drm_asahi_gem_mmap_offset gem_mmap_offset = {.handle =
                                                           bo->uapi_handle};
    int ret, flags;
+
+#ifdef __HAIKU__
+   /* No mmap() of the device: the driver clones the buffer into the team */
+   (void)gem_mmap_offset;
+   (void)ret;
+   (void)flags;
+   bo->_map = haiku_agx_map_bo(dev->fd, bo->uapi_handle, fixed_addr);
+   if (bo->_map == NULL)
+      fprintf(stderr, "mapping BO %u failed: %m\n", bo->uapi_handle);
+   return;
+#endif
 
    ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET, &gem_mmap_offset);
    if (ret) {

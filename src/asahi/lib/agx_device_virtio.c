@@ -14,6 +14,11 @@
 
 #include "asahi_proto.h"
 
+#ifdef __HAIKU__
+/* BSD's encoding of request codes (never reached: no virtio-gpu here) */
+#define _IOC_SIZE(request) IOCPARM_LEN(request)
+#endif
+
 /**
  * Helper for simple pass-thru ioctls
  */

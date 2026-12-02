@@ -52,8 +52,9 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
    ret = drmSyncobjWait(dev->fd, &fence->syncobj, 1, abs_timeout,
                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
-   assert(ret >= 0 || ret == -ETIME);
-   fence->signaled = (ret >= 0);
+   /* 0 or -ETIME (which is positive on Haiku: not "ret >= 0") */
+   assert(ret == 0 || ret == -ETIME);
+   fence->signaled = (ret == 0);
    return fence->signaled;
 }
 
@@ -62,6 +63,12 @@ agx_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
 {
    struct agx_device *dev = agx_device(screen);
    int fd = -1;
+
+#ifdef __HAIKU__
+   /* no sync files */
+   (void)dev;
+   return -1;
+#endif
 
    int ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
    assert(ret >= 0);
@@ -118,6 +125,27 @@ agx_fence_create(struct agx_context *ctx)
    struct agx_device *dev = agx_device(ctx->base.screen);
    int fd = -1, ret;
 
+#ifdef __HAIKU__
+   /* No sync files on Haiku: the snapshot is a sync object of its own that
+    * the last rendering's fence is transferred into. */
+   (void)fd;
+   struct pipe_fence_handle *fence = calloc(1, sizeof(*fence));
+   if (!fence)
+      return NULL;
+   ret = drmSyncobjCreate(dev->fd, 0, &fence->syncobj);
+   if (ret == 0)
+      ret = drmSyncobjTransfer(dev->fd, fence->syncobj, 0, ctx->syncobj, 0, 0);
+   if (ret) {
+      agx_msg("fence snapshot failed\n");
+      if (fence->syncobj)
+         drmSyncobjDestroy(dev->fd, fence->syncobj);
+      free(fence);
+      return NULL;
+   }
+   pipe_reference_init(&fence->reference, 1);
+   return fence;
+#endif
+
    /* Snapshot the last rendering out fence. We'd rather have another
     * syncobj instead of a sync file, but this is all we get.
     * (HandleToFD/FDToHandle just gives you another syncobj ID for the
@@ -154,6 +182,13 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    struct agx_context *ctx = agx_context(pctx);
    int fd = -1, ret;
    assert(!value);
+
+#ifdef __HAIKU__
+   /* no sync files to wait for on the GPU: waited for here */
+   (void)dev; (void)ctx; (void)fd; (void)ret;
+   agx_fence_finish(pctx->screen, pctx, f, OS_TIMEOUT_INFINITE);
+   return;
+#endif
 
    ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
    assert(!ret);

@@ -1,0 +1,331 @@
+/*
+ * Copyright 2026, air/OS. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ */
+
+/* air/OS (Haiku): the part of libdrm that Mesa's asahi driver uses, on top
+ * of the native "apple_agx" kernel driver of Apple's M1
+ * (/dev/graphics/apple_agx/0). Made from the Adreno driver's stand-in
+ * (tools/dragon-q8b/mesa/xf86drm.h in the air/OS tree).
+ *
+ * The kernel takes Linux's drm.h and asahi_drm.h structures unchanged. Its
+ * contract is headers/private/graphics/apple_agx/apple_agx_haiku.h in the
+ * air/OS tree: a request goes out as op code APPLE_AGX_HAIKU_OP(nr), nr
+ * being the Linux DRM ioctl number (the request's low 8 bits), with the
+ * length of the structure the request encodes (IOCPARM_LEN). So this needs
+ * no table.
+ *
+ * Semantics follow libdrm 2.4.123, with these differences:
+ *  - drmIoctl() returns -1 with errno set, as libdrm does; the sync object
+ *    functions return 0 or -errno like libdrm's, so a timed out wait gives
+ *    -ETIME (which is positive on Haiku: callers compare with -ETIME or 0,
+ *    never with "< 0");
+ *  - a sync object wait that runs out of time fails with ETIME whatever the
+ *    kernel used, and is not retried on EAGAIN.
+ * Sync object wait timeouts are absolute CLOCK_MONOTONIC nanoseconds, as on
+ * Linux (on Haiku that is system_time() * 1000); INT64_MAX waits for good.
+ *
+ * There are no file descriptors for buffers or sync objects (no PRIME, no
+ * sync files): those functions fail with EOPNOTSUPP. The asahi driver only
+ * reaches them for buffers shared with another process or API, which
+ * nothing on air/OS does yet.
+ */
+#ifndef __HAIKU__
+/* everywhere else (the host tools' build, for one): the real libdrm */
+#include_next <xf86drm.h>
+#else
+
+#ifndef HAIKU_AGX_XF86DRM_H
+#define HAIKU_AGX_XF86DRM_H
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <OS.h>
+
+#include "drm-uapi/drm.h"
+#include "drm-uapi/asahi_drm.h"
+
+/* from the air/OS tree, by path (the build adds its directory) */
+#include <apple_agx_haiku.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DRM_CLOEXEC O_CLOEXEC
+#define DRM_RDWR O_RDWR
+
+typedef struct _drmVersion {
+   int version_major;
+   int version_minor;
+   int version_patchlevel;
+   int name_len;
+   char *name;
+   int date_len;
+   char *date;
+   int desc_len;
+   char *desc;
+} drmVersion, *drmVersionPtr;
+
+static inline int
+drmIoctl(int fd, unsigned long request, void *arg)
+{
+   int ret = ioctl(fd, APPLE_AGX_HAIKU_OP(request & 0xff), arg,
+                   (size_t)IOCPARM_LEN(request));
+   return ret < 0 ? -1 : 0;
+}
+
+static inline void
+drmFreeVersion(drmVersionPtr version)
+{
+   if (version == NULL)
+      return;
+   free(version->name);
+   free(version->date);
+   free(version->desc);
+   free(version);
+}
+
+static inline drmVersionPtr
+drmGetVersion(int fd)
+{
+   struct drm_version request;
+   memset(&request, 0, sizeof(request));
+   if (drmIoctl(fd, DRM_IOCTL_VERSION, &request) != 0)
+      return NULL;
+   drmVersionPtr version = (drmVersionPtr)calloc(1, sizeof(*version));
+   if (version == NULL)
+      return NULL;
+   version->name = (char *)calloc(1, request.name_len + 1);
+   version->date = (char *)calloc(1, request.date_len + 1);
+   version->desc = (char *)calloc(1, request.desc_len + 1);
+   if (version->name == NULL || version->date == NULL
+       || version->desc == NULL) {
+      drmFreeVersion(version);
+      return NULL;
+   }
+   request.name = version->name;
+   request.date = version->date;
+   request.desc = version->desc;
+   if (drmIoctl(fd, DRM_IOCTL_VERSION, &request) != 0) {
+      drmFreeVersion(version);
+      return NULL;
+   }
+   version->version_major = request.version_major;
+   version->version_minor = request.version_minor;
+   version->version_patchlevel = request.version_patchlevel;
+   version->name_len = request.name_len;
+   version->date_len = request.date_len;
+   version->desc_len = request.desc_len;
+   return version;
+}
+
+static inline int
+drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
+{
+   struct drm_syncobj_create args;
+   memset(&args, 0, sizeof(args));
+   args.flags = flags;
+   if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &args) != 0)
+      return -errno;
+   *handle = args.handle;
+   return 0;
+}
+
+static inline int
+drmSyncobjDestroy(int fd, uint32_t handle)
+{
+   struct drm_syncobj_destroy args;
+   memset(&args, 0, sizeof(args));
+   args.handle = handle;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &args) != 0 ? -errno : 0;
+}
+
+static inline int
+haiku_agx_wait_result(void)
+{
+   if (errno == B_TIMED_OUT || errno == B_WOULD_BLOCK || errno == ETIME)
+      return -ETIME;
+   return -errno;
+}
+
+/* timeout_nsec is absolute (CLOCK_MONOTONIC), as in libdrm */
+static inline int
+drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
+               int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
+{
+   struct drm_syncobj_wait args;
+   memset(&args, 0, sizeof(args));
+   args.handles = (uint64_t)(uintptr_t)handles;
+   args.timeout_nsec = timeout_nsec;
+   args.count_handles = num_handles;
+   args.flags = flags;
+   if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &args) != 0)
+      return haiku_agx_wait_result();
+   if (first_signaled)
+      *first_signaled = args.first_signaled;
+   return 0;
+}
+
+static inline int
+drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
+                       unsigned num_handles, int64_t timeout_nsec,
+                       unsigned flags, uint32_t *first_signaled)
+{
+   struct drm_syncobj_timeline_wait args;
+   memset(&args, 0, sizeof(args));
+   args.handles = (uint64_t)(uintptr_t)handles;
+   args.points = (uint64_t)(uintptr_t)points;
+   args.timeout_nsec = timeout_nsec;
+   args.count_handles = num_handles;
+   args.flags = flags;
+   if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args) != 0)
+      return haiku_agx_wait_result();
+   if (first_signaled)
+      *first_signaled = args.first_signaled;
+   return 0;
+}
+
+static inline int
+drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count)
+{
+   struct drm_syncobj_array args;
+   memset(&args, 0, sizeof(args));
+   args.handles = (uint64_t)(uintptr_t)handles;
+   args.count_handles = handle_count;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &args) != 0 ? -errno : 0;
+}
+
+static inline int
+drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count)
+{
+   struct drm_syncobj_array args;
+   memset(&args, 0, sizeof(args));
+   args.handles = (uint64_t)(uintptr_t)handles;
+   args.count_handles = handle_count;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &args) != 0 ? -errno : 0;
+}
+
+static inline int
+drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points,
+                         uint32_t handle_count)
+{
+   struct drm_syncobj_timeline_array args;
+   memset(&args, 0, sizeof(args));
+   args.handles = (uint64_t)(uintptr_t)handles;
+   args.points = (uint64_t)(uintptr_t)points;
+   args.count_handles = handle_count;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &args) != 0
+      ? -errno : 0;
+}
+
+static inline int
+drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
+                uint32_t handle_count)
+{
+   struct drm_syncobj_timeline_array args;
+   memset(&args, 0, sizeof(args));
+   args.handles = (uint64_t)(uintptr_t)handles;
+   args.points = (uint64_t)(uintptr_t)points;
+   args.count_handles = handle_count;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_QUERY, &args) != 0 ? -errno : 0;
+}
+
+static inline int
+drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
+                   uint32_t src_handle, uint64_t src_point, uint32_t flags)
+{
+   struct drm_syncobj_transfer args;
+   memset(&args, 0, sizeof(args));
+   args.src_handle = src_handle;
+   args.dst_handle = dst_handle;
+   args.src_point = src_point;
+   args.dst_point = dst_point;
+   args.flags = flags;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &args) != 0 ? -errno : 0;
+}
+
+/* no sync files and no PRIME on Haiku yet */
+static inline int
+drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
+{
+   (void)fd; (void)handle;
+   *sync_file_fd = -1;
+   return -EOPNOTSUPP;
+}
+
+static inline int
+drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
+{
+   (void)fd; (void)handle; (void)sync_file_fd;
+   return -EOPNOTSUPP;
+}
+
+static inline int
+drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
+{
+   (void)fd; (void)obj_fd; (void)handle;
+   return -EOPNOTSUPP;
+}
+
+static inline int
+drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd)
+{
+   (void)fd; (void)handle;
+   *obj_fd = -1;
+   return -EOPNOTSUPP;
+}
+
+static inline int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+   (void)fd; (void)prime_fd; (void)handle;
+   errno = EOPNOTSUPP;
+   return -1;
+}
+
+static inline int
+drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
+{
+   (void)fd; (void)handle; (void)flags;
+   *prime_fd = -1;
+   errno = EOPNOTSUPP;
+   return -1;
+}
+
+/* APPLE_AGX_HAIKU_NR_MAP_BO: the buffer cloned into this team, at
+ * fixed_address if it is not NULL. Unmapped with delete_area(). */
+static inline void *
+haiku_agx_map_bo(int fd, uint32_t handle, void *fixed_address)
+{
+   struct apple_agx_haiku_map_bo args;
+   memset(&args, 0, sizeof(args));
+   args.handle = handle;
+   args.address = (uint64_t)(uintptr_t)fixed_address;
+   if (ioctl(fd, APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_MAP_BO), &args,
+             sizeof(args)) < 0)
+      return NULL;
+   return (void *)(uintptr_t)args.address;
+}
+
+static inline void
+haiku_agx_unmap_bo(void *address)
+{
+   area_id area = area_for(address);
+   if (area >= 0)
+      delete_area(area);
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HAIKU_AGX_XF86DRM_H */
+#endif /* __HAIKU__ */

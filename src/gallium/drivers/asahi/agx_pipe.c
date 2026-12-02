@@ -249,9 +249,15 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
 
    struct agx_resource *rsrc = agx_resource(cur);
 
+#ifdef __HAIKU__
+   /* no KMS device to scan out from (no renderonly) */
+   if (false) {
+#else
    if (handle->type == WINSYS_HANDLE_TYPE_KMS && dev->ro) {
+#endif
       rsrc_debug(rsrc, "Get handle: %p (KMS RO)\n", rsrc);
 
+#ifndef __HAIKU__
       if (!rsrc->scanout && dev->ro && (rsrc->base.bind & PIPE_BIND_SCANOUT)) {
          rsrc->scanout =
             renderonly_scanout_for_resource(&rsrc->base, dev->ro, NULL);
@@ -261,6 +267,7 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
          return false;
 
       return renderonly_get_handle(rsrc->scanout, handle);
+#endif
    } else if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
       rsrc_debug(rsrc, "Get handle: %p (KMS)\n", rsrc);
 
@@ -608,8 +615,10 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
    if (prsrc->target == PIPE_BUFFER)
       util_range_destroy(&rsrc->valid_buffer_range);
 
+#ifndef __HAIKU__
    if (rsrc->scanout)
       renderonly_scanout_destroy(rsrc->scanout, agx_screen->dev.ro);
+#endif
 
    agx_bo_unreference(&agx_screen->dev, rsrc->bo);
    FREE(rsrc);

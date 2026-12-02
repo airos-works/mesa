@@ -537,28 +537,56 @@ haiku_display_destroy(_EGLDisplay *disp)
 /* The apple_agx driver publishes its device here. */
 static const char kHaikuDefaultAgxDevice[] = "/dev/graphics/apple_agx/0";
 
+/* The device to use (HAIKU_AGX_DEVICE: another one; "none" or "softpipe":
+ * none), opened, if it answers: published, its firmware running (not
+ * "start false", not crashed); -1 otherwise. */
+static int
+haiku_asahi_open_device(void)
+{
+   const char *device = getenv("HAIKU_AGX_DEVICE");
+   if (device == NULL || *device == '\0')
+      device = kHaikuDefaultAgxDevice;
+   if (device[0] != '/' || access(device, R_OK | W_OK) != 0)
+      return -1;
+   int fd = open(device, O_RDWR | O_CLOEXEC);
+   if (fd < 0)
+      return -1;
+   drmVersionPtr version = drmGetVersion(fd);
+   if (version == NULL) {
+      close(fd);
+      return -1;
+   }
+   drmFreeVersion(version);
+   return fd;
+}
+
+/* For libglvnd (eglglvnd.c), asked once per process: whether this vendor
+ * offers a display. HAIKU_AGX_DEVICE=softpipe: always, drawn by this
+ * Mesa's softpipe (to compare with the GPU). */
+extern "C" bool
+haiku_egl_asahi_device_answers(void)
+{
+   static int answers = -1;
+   if (answers < 0) {
+      const char *device = getenv("HAIKU_AGX_DEVICE");
+      int fd = haiku_asahi_open_device();
+      answers = fd >= 0 || (device != NULL && strcmp(device, "softpipe") == 0);
+      if (fd >= 0)
+         close(fd);
+   }
+   return answers > 0;
+}
+
 static struct pipe_screen *
 haiku_asahi_screen_create(_EGLDisplay *disp)
 {
    if (disp->Options.ForceSoftware)
       return NULL;
-   const char *device = getenv("HAIKU_AGX_DEVICE");
-   if (device == NULL || *device == '\0')
-      device = kHaikuDefaultAgxDevice;
-   if (strcmp(device, "none") == 0 || access(device, R_OK | W_OK) != 0)
-      return NULL;
-   int fd = open(device, O_RDWR | O_CLOEXEC);
+   /* A device that does not answer leaves no descriptor open (Mesa's
+    * screen cache keeps the duplicate of one it failed on). */
+   int fd = haiku_asahi_open_device();
    if (fd < 0)
       return NULL;
-   /* A published device whose firmware is not running (not started, or
-    * crashed) answers no request: software, without leaving a descriptor
-    * open (Mesa's screen cache keeps the duplicate of one it failed on). */
-   drmVersionPtr version = drmGetVersion(fd);
-   if (version == NULL) {
-      close(fd);
-      return NULL;
-   }
-   drmFreeVersion(version);
    /* the winsys keeps a duplicate of the descriptor */
    struct pipe_screen *screen = asahi_drm_screen_create(fd, NULL);
    close(fd);
@@ -583,8 +611,10 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
 #ifdef GALLIUM_ASAHI
    /* Apple's M1 GPU (apple_agx): whenever its driver publishes the device
     * and the firmware runs; HAIKU_AGX_DEVICE names another device, or
-    * "none" for software. A device that does not come up (the driver
-    * switched off, the firmware crashed) leaves software rendering. */
+    * "none"/"softpipe" for software. Through libglvnd this vendor offers
+    * no display where the device does not answer (eglglvnd.c); called
+    * otherwise, or should the device go away in between, this Mesa's own
+    * softpipe draws. */
    screen = haiku_asahi_screen_create(disp);
    if (screen)
       hgl_dpy->native_csf = true;

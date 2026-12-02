@@ -57,10 +57,24 @@ __eglGLVNDGetVendorString(int name)
    return NULL;
 }
 
+#if defined(__HAIKU__) && defined(GALLIUM_ASAHI)
+/* egl_haiku.cpp: whether the M1's GPU device answers */
+bool haiku_egl_asahi_device_answers(void);
+#endif
+
 static EGLDisplay
 __eglGLVNDGetPlatformDisplay(EGLenum platform, void *native_display,
                              const EGLAttrib *attrib_list)
 {
+#if defined(__HAIKU__) && defined(GALLIUM_ASAHI)
+   /* air/OS on Apple's M1: this Mesa is a vendor of its own, listed before
+    * the system's; it offers a display only where the GPU's device answers
+    * (the driver on, its firmware running), and libglvnd otherwise goes on
+    * to the next vendor, the system's Mesa (softpipe). No error: the
+    * display is just not this vendor's. */
+   if (!haiku_egl_asahi_device_answers())
+      return EGL_NO_DISPLAY;
+#endif
    if (platform == EGL_NONE) {
       assert(native_display == (void *)EGL_DEFAULT_DISPLAY);
       assert(attrib_list == NULL);

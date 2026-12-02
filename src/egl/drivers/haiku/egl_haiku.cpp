@@ -26,6 +26,8 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -60,6 +62,7 @@ extern "C" {
 #include "asahi/drm/asahi_drm_public.h"
 }
 #include <fcntl.h>
+#include <xf86drm.h>
 #endif
 
 #include <Bitmap.h>
@@ -94,11 +97,54 @@ struct haiku_egl_context {
    struct hgl_context *ctx;
 };
 
+/* HAIKU_EGL_STATS=<seconds>: every so many seconds a window surface prints
+ * its frame rate and where eglSwapBuffers() spent its time (the throttle
+ * fence, the presentation) to stderr; the instrumented frame rate of
+ * milestone 4 (docs/apple-silicon/LAB.md). */
+/* the time the present callback spent mapping the colour buffer (the GPU's
+ * copy to linear memory, waited for), for the statistics */
+static __thread bigtime_t sPresentMapTime;
+
+struct haiku_egl_stats {
+   bigtime_t period, start, last, swap, wait, present, map, max_swap;
+   uint32_t frames;
+};
+
 struct haiku_egl_surface {
    _EGLSurface base;
    struct hgl_buffer *fb;
    struct pipe_fence_handle *throttle_fence;
+   struct haiku_egl_stats stats;
 };
+
+static void
+haiku_stats_init(struct haiku_egl_stats *stats)
+{
+   memset(stats, 0, sizeof(*stats));
+   const char *value = getenv("HAIKU_EGL_STATS");
+   if (value != NULL && atof(value) > 0)
+      stats->period = bigtime_t(atof(value) * 1000000);
+}
+
+static void
+haiku_stats_print(struct haiku_egl_surface *surf, bigtime_t now, bool last)
+{
+   struct haiku_egl_stats *stats = &surf->stats;
+   if (stats->frames == 0 || now <= stats->start)
+      return;
+   double n = stats->frames;
+   fprintf(stderr, "haiku egl stats: team %" B_PRId32 " %ux%u %s%u frames in "
+      "%.2f s: %.2f frames/s; swap %.3f ms (max %.3f), fence wait %.3f, "
+      "present %.3f (map %.3f) ms\n", (int32)getpid(), surf->fb->width, surf->fb->height,
+      last ? "last " : "", stats->frames, (now - stats->start) / 1e6,
+      n * 1e6 / (now - stats->start), stats->swap / n / 1e3,
+      stats->max_swap / 1e3, stats->wait / n / 1e3,
+      stats->present / n / 1e3, stats->map / n / 1e3);
+   bigtime_t period = stats->period;
+   memset(stats, 0, sizeof(*stats));
+   stats->period = period;
+   stats->start = now;
+}
 
 static void update_size(struct hgl_buffer *buffer);
 
@@ -117,6 +163,8 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
       return false;
 
    const unsigned width = texture->width0, height = texture->height0;
+   /* (Filling a bitmap the window gave back, instead of a new one each
+    * frame, was tried: no faster on the M1, and it could tear.) */
    BBitmap *bitmap = new(std::nothrow) BBitmap(
       BRect(0, 0, width - 1, height - 1), 0, B_RGBA32);
    if (!bitmap || bitmap->InitCheck() != B_OK) {
@@ -128,8 +176,10 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
    struct pipe_box box;
    u_box_2d(0, 0, width, height, &box);
    struct pipe_transfer *transfer = NULL;
+   const bigtime_t map_start = system_time();
    const uint8_t *pixels = static_cast<const uint8_t *>(
       pipe->texture_map(pipe, texture, 0, PIPE_MAP_READ, &box, &transfer));
+   sPresentMapTime += system_time() - map_start;
    if (!pixels || transfer->stride < row_bytes ||
        bitmap->BytesPerRow() < int64_t(row_bytes)) {
       if (pixels)
@@ -138,10 +188,17 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
       return false;
    }
 
-   memset(bitmap->Bits(), 0, bitmap->BitsLength());
-   for (unsigned y = 0; y < height; ++y)
-      memcpy(static_cast<uint8_t *>(bitmap->Bits()) + size_t(y) * bitmap->BytesPerRow(),
-             pixels + size_t(y) * transfer->stride, row_bytes);
+   uint8_t *bits = static_cast<uint8_t *>(bitmap->Bits());
+   const size_t bpr = bitmap->BytesPerRow();
+   if (bpr == row_bytes && transfer->stride == row_bytes) {
+      memcpy(bits, pixels, row_bytes * height);
+   } else {
+      for (unsigned y = 0; y < height; ++y) {
+         memcpy(bits + size_t(y) * bpr, pixels + size_t(y) * transfer->stride,
+                row_bytes);
+         memset(bits + size_t(y) * bpr + row_bytes, 0, bpr - row_bytes);
+      }
+   }
    pipe->texture_unmap(pipe, transfer);
    delete static_cast<BitmapHook *>(buffer->winsysContext)->SetBitmap(bitmap);
    return true;
@@ -182,6 +239,7 @@ haiku_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
       return NULL;
    }
 
+   haiku_stats_init(&wgl_surf->stats);
    wgl_surf->fb->update_size = update_size;
    if (hgl_dpy->native_csf)
       wgl_surf->fb->present = haiku_present_texture;
@@ -251,6 +309,8 @@ haiku_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
       struct haiku_egl_surface *hgl_surf = haiku_egl_surface(surf);
       struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
       screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
+      if (hgl_surf->stats.period > 0)
+         haiku_stats_print(hgl_surf, system_time(), true);
 
       // Unset bitmap to release ownership. Bitmap will be deleted later
       // when destroying framebuffer.
@@ -317,6 +377,9 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
 
    struct st_context *st = hgl_ctx->ctx->st;
    struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
+   struct haiku_egl_stats *stats = &hgl_surf->stats;
+   const bigtime_t swap_start = stats->period > 0 ? system_time() : 0;
+   bigtime_t wait_end = swap_start, present_start = swap_start;
 
    _mesa_glthread_finish(st->ctx);
 
@@ -331,11 +394,19 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
    struct pipe_fence_handle *new_fence = NULL;
    st_context_flush(st, ST_FLUSH_FRONT, &new_fence, NULL, NULL);
    if (hgl_surf->throttle_fence) {
+      if (stats->period > 0)
+         present_start = system_time();
       screen->fence_finish(screen, NULL, hgl_surf->throttle_fence,
                            OS_TIMEOUT_INFINITE);
       screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
+      if (stats->period > 0)
+         stats->wait += system_time() - present_start;
    }
    hgl_surf->throttle_fence = new_fence;
+   if (stats->period > 0) {
+      wait_end = system_time();
+      sPresentMapTime = 0;
+   }
 
    // flush back buffer and swap buffers if double buffering is used
    if (backBuffer != NULL) {
@@ -355,6 +426,22 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
    update_size(buffer);
 
    st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
+
+   if (stats->period > 0) {
+      bigtime_t now = system_time();
+      if (stats->start == 0) {
+         /* the first frame starts the count */
+         stats->start = now;
+      } else {
+         stats->frames++;
+         stats->swap += now - swap_start;
+         stats->present += now - wait_end;
+         stats->map += sPresentMapTime;
+         stats->max_swap = std::max(stats->max_swap, now - swap_start);
+         if (now - stats->start >= stats->period)
+            haiku_stats_print(hgl_surf, now, false);
+      }
+   }
 
    return EGL_TRUE;
 }
@@ -463,6 +550,15 @@ haiku_asahi_screen_create(_EGLDisplay *disp)
    int fd = open(device, O_RDWR | O_CLOEXEC);
    if (fd < 0)
       return NULL;
+   /* A published device whose firmware is not running (not started, or
+    * crashed) answers no request: software, without leaving a descriptor
+    * open (Mesa's screen cache keeps the duplicate of one it failed on). */
+   drmVersionPtr version = drmGetVersion(fd);
+   if (version == NULL) {
+      close(fd);
+      return NULL;
+   }
+   drmFreeVersion(version);
    /* the winsys keeps a duplicate of the descriptor */
    struct pipe_screen *screen = asahi_drm_screen_create(fd, NULL);
    close(fd);

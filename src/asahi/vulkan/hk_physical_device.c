@@ -30,7 +30,19 @@
 #include <string.h>
 #include <xf86drm.h>
 #include <sys/stat.h>
+#ifdef __HAIKU__
+/* no sys/sysmacros.h: the device number as libdrm's would split it */
+#define major(dev) ((unsigned)(((dev) >> 8) & 0xfff))
+#define minor(dev) ((unsigned)((dev) & 0xff))
+#else
 #include <sys/sysmacros.h>
+#endif
+
+/* Haiku (apple_agx): no file descriptors for buffers or sync objects (no
+ * PRIME, no sync files) and no DRM device nodes, so none of the extensions
+ * that hand them out or take them in.
+ */
+#define HK_HAVE_FDS (!DETECT_OS_HAIKU)
 
 static uint32_t
 hk_get_vk_version()
@@ -64,11 +76,11 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = true,
       .KHR_external_fence = true,
-      .KHR_external_fence_fd = true,
+      .KHR_external_fence_fd = HK_HAVE_FDS,
       .KHR_external_memory = true,
-      .KHR_external_memory_fd = true,
+      .KHR_external_memory_fd = HK_HAVE_FDS,
       .KHR_external_semaphore = true,
-      .KHR_external_semaphore_fd = true,
+      .KHR_external_semaphore_fd = HK_HAVE_FDS,
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric = false,
       .KHR_get_memory_requirements2 = true,
@@ -148,7 +160,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
-      .EXT_external_memory_dma_buf = true,
+      .EXT_external_memory_dma_buf = HK_HAVE_FDS,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -156,7 +168,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .EXT_host_query_reset = true,
       .EXT_host_image_copy = true,
       .EXT_image_2d_view_of_3d = true,
-      .EXT_image_drm_format_modifier = true,
+      .EXT_image_drm_format_modifier = HK_HAVE_FDS,
       .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = false,
       .EXT_image_view_min_lod = instance->image_view_min_lod,
@@ -173,12 +185,12 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
-      .EXT_physical_device_drm = true,
+      .EXT_physical_device_drm = HK_HAVE_FDS,
       .EXT_primitive_topology_list_restart = true,
       .EXT_private_data = true,
       .EXT_primitives_generated_query = false,
       .EXT_provoking_vertex = true,
-      .EXT_queue_family_foreign = true,
+      .EXT_queue_family_foreign = HK_HAVE_FDS,
       .EXT_robustness2 = true,
       .EXT_sample_locations = true,
       .EXT_sampler_filter_minmax = false,

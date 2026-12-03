@@ -12,6 +12,7 @@
 #include "vulkan/wsi/wsi_common.h"
 
 #include "util/build_id.h"
+#include "util/disk_cache.h"
 #include "util/driconf.h"
 #include "util/mesa-sha1.h"
 
@@ -156,6 +157,19 @@ hk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       hk_create_drm_physical_device;
    instance->vk.physical_devices.destroy = hk_physical_device_destroy;
 
+#ifdef __HAIKU__
+   /* No dl_iterate_phdr() on Haiku: the library's file identifies the
+    * build (as the asahi Gallium driver's shader cache does). */
+   static_assert(sizeof(instance->driver_build_sha) == SHA1_DIGEST_LENGTH);
+   struct mesa_sha1 sha1_ctx;
+   _mesa_sha1_init(&sha1_ctx);
+   if (!disk_cache_get_function_identifier(hk_CreateInstance, &sha1_ctx)) {
+      result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                         "Failed to identify the driver's build");
+      goto fail_init;
+   }
+   _mesa_sha1_final(&sha1_ctx, instance->driver_build_sha);
+#else
    const struct build_id_note *note =
       build_id_find_nhdr_for_addr(hk_CreateInstance);
    if (!note) {
@@ -173,6 +187,7 @@ hk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 
    static_assert(sizeof(instance->driver_build_sha) == SHA1_DIGEST_LENGTH);
    memcpy(instance->driver_build_sha, build_id_data(note), SHA1_DIGEST_LENGTH);
+#endif
 
    *pInstance = hk_instance_to_handle(instance);
    return VK_SUCCESS;

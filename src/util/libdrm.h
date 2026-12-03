@@ -30,7 +30,9 @@
 #ifndef LIBDRM_H
 #define LIBDRM_H
 
-#ifdef HAVE_LIBDRM
+#if defined(HAVE_LIBDRM) || defined(__HAIKU__)
+/* Haiku: include/xf86drm.h, the apple_agx driver's stand-in for libdrm
+ * (its devices are the GPU's; these stubs' -ENOENT is positive there) */
 #include <xf86drm.h>
 #else
 

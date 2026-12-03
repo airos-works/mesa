@@ -239,6 +239,19 @@ drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
 }
 
 static inline int
+drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points,
+                 uint32_t handle_count, uint32_t flags)
+{
+   struct drm_syncobj_timeline_array args;
+   memset(&args, 0, sizeof(args));
+   args.handles = (uint64_t)(uintptr_t)handles;
+   args.points = (uint64_t)(uintptr_t)points;
+   args.count_handles = handle_count;
+   args.flags = flags;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_QUERY, &args) != 0 ? -errno : 0;
+}
+
+static inline int
 drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
                    uint32_t src_handle, uint64_t src_point, uint32_t flags)
 {
@@ -298,6 +311,163 @@ drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
    *prime_fd = -1;
    errno = EOPNOTSUPP;
    return -1;
+}
+
+/* DRM_IOCTL_GET_CAP: apple_agx answers DRM_CAP_SYNCOBJ and
+ * DRM_CAP_SYNCOBJ_TIMELINE (1), EINVAL for the others */
+static inline int
+drmGetCap(int fd, uint64_t capability, uint64_t *value)
+{
+   struct drm_get_cap cap;
+   memset(&cap, 0, sizeof(cap));
+   cap.capability = capability;
+   int ret = drmIoctl(fd, DRM_IOCTL_GET_CAP, &cap);
+   if (ret != 0)
+      return -errno;
+   *value = cap.value;
+   return 0;
+}
+
+/* Devices (the Vulkan driver finds its GPU through these): one platform
+ * device with one render node, apple_agx's device, when it opens and its
+ * driver answers DRM_IOCTL_VERSION as "asahi"; none otherwise. */
+#define DRM_NODE_PRIMARY 0
+#define DRM_NODE_CONTROL 1
+#define DRM_NODE_RENDER 2
+#define DRM_NODE_MAX 3
+
+#define DRM_BUS_PCI 0
+#define DRM_BUS_USB 1
+#define DRM_BUS_PLATFORM 2
+#define DRM_BUS_HOST1X 3
+
+#define DRM_PLATFORM_DEVICE_NAME_LEN 512
+
+#define HAIKU_AGX_DEVICE_PATH "/dev/graphics/apple_agx/0"
+
+typedef struct _drmPlatformBusInfo {
+   char fullname[DRM_PLATFORM_DEVICE_NAME_LEN];
+} drmPlatformBusInfo, *drmPlatformBusInfoPtr;
+
+typedef struct _drmPlatformDeviceInfo {
+   char **compatible;
+} drmPlatformDeviceInfo, *drmPlatformDeviceInfoPtr;
+
+typedef struct _drmDevice {
+   char **nodes;
+   int available_nodes;
+   int bustype;
+   union {
+      drmPlatformBusInfoPtr platform;
+   } businfo;
+   union {
+      drmPlatformDeviceInfoPtr platform;
+   } deviceinfo;
+} drmDevice, *drmDevicePtr;
+
+static inline void
+drmFreeDevice(drmDevicePtr *device)
+{
+   if (device == NULL || *device == NULL)
+      return;
+   free(*device);
+   *device = NULL;
+}
+
+static inline void
+drmFreeDevices(drmDevicePtr devices[], int count)
+{
+   for (int i = 0; i < count; i++)
+      drmFreeDevice(&devices[i]);
+}
+
+/* one allocation: the device, its node table, its bus information and the
+ * node's path */
+static inline drmDevicePtr
+haiku_agx_make_device(void)
+{
+   struct {
+      drmDevice device;
+      char *nodes[DRM_NODE_MAX];
+      drmPlatformBusInfo bus;
+      drmPlatformDeviceInfo info;
+      char *compatible[2];
+      char path[sizeof(HAIKU_AGX_DEVICE_PATH)];
+   } *all = (__typeof__(all))calloc(1, sizeof(*all));
+   if (all == NULL)
+      return NULL;
+   strcpy(all->path, HAIKU_AGX_DEVICE_PATH);
+   strcpy(all->bus.fullname, "/soc/gpu");
+   all->compatible[0] = (char *)"apple,agx-t8103";
+   all->info.compatible = all->compatible;
+   all->nodes[DRM_NODE_RENDER] = all->path;
+   all->device.nodes = all->nodes;
+   all->device.available_nodes = 1 << DRM_NODE_RENDER;
+   all->device.bustype = DRM_BUS_PLATFORM;
+   all->device.businfo.platform = &all->bus;
+   all->device.deviceinfo.platform = &all->info;
+   return &all->device;
+}
+
+static inline bool
+haiku_agx_device_answers(void)
+{
+   int fd = open(HAIKU_AGX_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+   drmVersionPtr version = drmGetVersion(fd);
+   bool asahi = version != NULL && strcmp(version->name, "asahi") == 0;
+   drmFreeVersion(version);
+   close(fd);
+   return asahi;
+}
+
+static inline int
+drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
+{
+   (void)flags;
+   if (!haiku_agx_device_answers())
+      return 0;
+   if (devices == NULL || max_devices < 1)
+      return 1;
+   devices[0] = haiku_agx_make_device();
+   return devices[0] != NULL ? 1 : -ENOMEM;
+}
+
+static inline int
+drmGetDevices(drmDevicePtr devices[], int max_devices)
+{
+   return drmGetDevices2(0, devices, max_devices);
+}
+
+/* the device of a render node's device number, as stat() gives it for
+ * HAIKU_AGX_DEVICE_PATH: there is only the one */
+static inline int
+drmGetDeviceFromDevId(dev_t device_id, uint32_t flags, drmDevicePtr *device)
+{
+   (void)device_id; (void)flags;
+   *device = haiku_agx_make_device();
+   return *device != NULL ? 0 : -ENOMEM;
+}
+
+static inline int
+drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+{
+   (void)fd;
+   return drmGetDeviceFromDevId(0, flags, device);
+}
+
+static inline int
+drmGetDevice(int fd, drmDevicePtr *device)
+{
+   return drmGetDevice2(fd, 0, device);
+}
+
+static inline int
+drmGetNodeTypeFromFd(int fd)
+{
+   (void)fd;
+   return DRM_NODE_RENDER;
 }
 
 /* APPLE_AGX_HAIKU_NR_MAP_BO: the buffer cloned into this team, at

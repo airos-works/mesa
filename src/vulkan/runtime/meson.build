@@ -57,6 +57,10 @@ vulkan_lite_runtime_deps = [
 if dep_libdrm.found()
   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
   vulkan_lite_runtime_deps += dep_libdrm
+elif host_machine.system() == 'haiku' and with_asahi_vk
+  # Haiku: honeykrisp's sync objects through include/xf86drm.h, the
+  # apple_agx driver's stand-in for libdrm
+  vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
 endif
 
 if with_platform_android

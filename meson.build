@@ -1647,7 +1647,9 @@ else
   dep_regex = null_dep
 endif
 
-if with_platform_haiku
+# Haiku's sockets are in libnetwork, also for a build without the Haiku
+# platform (the asahi Vulkan driver's, platforms=wayland)
+if host_machine.system() == 'haiku'
   dep_network = cc.find_library('network')
 endif
 

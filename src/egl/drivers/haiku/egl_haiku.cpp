@@ -491,6 +491,15 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
 
    _mesa_glthread_finish(st->ctx);
 
+#ifdef GALLIUM_ASAHI
+   /* A context whose work the GPU no longer takes (apple_agx refused it:
+    * its work made the GPU fault, or the GPU is lost) draws nothing more:
+    * its swaps are paced at 60 a second instead of spinning a core. */
+   if (st->pipe->get_device_reset_status != NULL &&
+       st->pipe->get_device_reset_status(st->pipe) != PIPE_NO_RESET)
+      snooze(16667);
+#endif
+
    struct hgl_buffer *buffer = hgl_surf->fb;
    auto &frontBuffer = buffer->textures[ST_ATTACHMENT_FRONT_LEFT];
    auto &backBuffer = buffer->textures[ST_ATTACHMENT_BACK_LEFT];

@@ -828,6 +828,13 @@ agx_create_command_queue(struct agx_device *dev,
       asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &queue_create);
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %m\n");
+#ifdef __HAIKU__
+      /* air/OS: apple_agx makes no queue once the GPU is lost (its
+       * firmware crashed): the context is not created (agx_pipe.c) */
+      if (dev->debug & AGX_DBG_1QUEUE)
+         simple_mtx_unlock(&dev->vma_lock);
+      return 0;
+#endif
       assert(0);
    }
 

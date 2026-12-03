@@ -885,6 +885,25 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    u_rwlock_rdunlock(&screen->destroy_lock);
 
+#ifdef __HAIKU__
+   /* air/OS' apple_agx refuses the work of a context whose work made the
+    * GPU fault or time out (ECANCELED) and all work once the GPU is lost
+    * (ENODEV: its firmware crashed), and signals the submission's sync
+    * objects itself, so nothing waits for it. The context reports the loss
+    * (GL robustness) and goes on drawing nothing, rather than abort. */
+   if (ret) {
+      int error = errno;
+      if (!ctx->any_faults) {
+         fprintf(stderr, "asahi: the GPU refused this context's work (%s): "
+                 "the context is lost\n", strerror(error));
+      }
+      ctx->any_faults = true;
+      ctx->reset_status = error == ENODEV ? PIPE_UNKNOWN_CONTEXT_RESET
+                                          : PIPE_GUILTY_CONTEXT_RESET;
+      ret = 0;
+   }
+#endif
+
    if (ret) {
       if (compute) {
          fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT compute failed: %m\n");

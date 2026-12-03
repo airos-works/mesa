@@ -1782,6 +1782,10 @@ asahi_get_device_reset_status(struct pipe_context *pipe)
 {
    struct agx_context *ctx = agx_context(pipe);
 
+#ifdef __HAIKU__
+   if (ctx->any_faults)
+      return ctx->reset_status;
+#endif
    return ctx->any_faults ? PIPE_GUILTY_CONTEXT_RESET : PIPE_NO_RESET;
 }
 
@@ -1820,6 +1824,14 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
     */
 
    ctx->queue_id = agx_create_command_queue(agx_device(screen), priority);
+#ifdef __HAIKU__
+   /* No queue: the GPU is lost (apple_agx), no new context on it */
+   if (ctx->queue_id == 0) {
+      u_upload_destroy(pctx->stream_uploader);
+      ralloc_free(ctx);
+      return NULL;
+   }
+#endif
    ctx->virt_ring_idx = priority + 1;
 
    pctx->destroy = agx_destroy_context;

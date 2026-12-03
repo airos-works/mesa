@@ -696,6 +696,12 @@ struct agx_context {
    struct agx_bg_eot_cache bg_eot;
 
    bool any_faults;
+#ifdef __HAIKU__
+   /* What glGetGraphicsResetStatus() reports once the kernel refused a
+    * submission: the context's own work made the GPU fault or time out
+    * (guilty), or the GPU is gone (unknown). */
+   enum pipe_reset_status reset_status;
+#endif
 
    uint32_t syncobj;
    uint32_t dummy_syncobj;

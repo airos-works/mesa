@@ -604,7 +604,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    params_size = dev->ops.get_params(dev, &dev->params, sizeof(dev->params));
    if (params_size <= 0) {
+#ifndef __HAIKU__
       assert(0);
+#endif
+      /* air/OS: apple_agx answers nothing once its GPU is lost; no device */
       return false;
    }
    assert(params_size >= sizeof(dev->params));
@@ -692,7 +695,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
    int ret = asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_CREATE, &vm_create);
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_CREATE failed: %m\n");
+#ifndef __HAIKU__
       assert(0);
+#endif
       return false;
    }
 

@@ -23,11 +23,14 @@
 
 #include "vk_drm_syncobj.h"
 
+#include <errno.h>
 #include <sched.h>
+#include <string.h>
 #include <xf86drm.h>
 
 #include "drm-uapi/drm.h"
 
+#include "util/detect_os.h"
 #include "util/libsync.h"
 #include "util/os_time.h"
 #include "util/u_sync_provider.h"
@@ -355,6 +358,15 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
 
    if (err && errno == ETIME) {
       return VK_TIMEOUT;
+#if DETECT_OS_HAIKU
+   } else if (err && (errno == ECANCELED || errno == ENODEV || errno == EIO)) {
+      /* air/OS' apple_agx fails a wait with WAIT_FOR_SUBMIT when the work
+       * waited for will never be done: the GPU is lost (ENODEV), or a queue
+       * of the file is (its work made the GPU fault or time out: ECANCELED,
+       * EIO), or the job waited for failed. */
+      return vk_device_set_lost(device, "DRM_IOCTL_SYNCOBJ_WAIT: %s",
+                                strerror(errno));
+#endif
    } else if (err) {
       return vk_errorf(device, VK_ERROR_UNKNOWN,
                        "DRM_IOCTL_SYNCOBJ_WAIT failed: %m");

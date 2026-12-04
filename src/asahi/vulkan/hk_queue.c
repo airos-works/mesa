@@ -25,6 +25,8 @@
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
+#include <errno.h>
+#include <string.h>
 #include <xf86drm.h>
 #include "util/list.h"
 #include "util/macros.h"
@@ -275,10 +277,16 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    if (dev->dev.is_virtio)
       u_rwlock_rdunlock(&dev->external_bos.lock);
 
-   /* XXX: don't trap */
+   /* The kernel refuses work it will not do: on air/OS apple_agx refuses the
+    * submissions of a file whose work made the GPU fault or time out
+    * (ECANCELED) and all work once the GPU is lost (ENODEV), and signals
+    * their sync objects itself. The queue is then lost (hk_queue_submit()),
+    * and the program learns it from VK_ERROR_DEVICE_LOST rather than an
+    * abort (airos-works/haiku#332). */
    if (ret) {
-      fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT failed: %m\n");
-      assert(0);
+      const int error = errno;
+      return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
+                       "DRM_IOCTL_ASAHI_SUBMIT failed: %s", strerror(error));
    }
 
    return VK_SUCCESS;
@@ -895,7 +903,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       return VK_ERROR_DEVICE_LOST;
 
    VkResult result = queue_submit(dev, queue, submit);
-   if (result != VK_SUCCESS)
+   if (result == VK_ERROR_DEVICE_LOST)
+      result = vk_queue_set_lost(&queue->vk, "Submit refused by the kernel");
+   else if (result != VK_SUCCESS)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
 
    if (dev->dev.debug & AGX_DBG_SYNC) {
@@ -963,6 +973,7 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
     */
    enum drm_asahi_priority drm_priority = translate_priority(priority);
    if (drm_priority >= DRM_ASAHI_PRIORITY_HIGH) {
+      vk_free(&dev->vk.alloc, queue);
       return VK_ERROR_NOT_PERMITTED_EXT;
    }
 
@@ -974,6 +985,16 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 
    queue->drm.id = agx_create_command_queue(&dev->dev, drm_priority);
    queue->drm.virt_ring_idx = drm_priority + 1;
+#ifdef __HAIKU__
+   /* No queue (agx_create_command_queue() returns 0 there): apple_agx makes
+    * none once the GPU is lost; no device on it either. */
+   if (queue->drm.id == 0) {
+      vk_queue_finish(&queue->vk);
+      vk_free(&dev->vk.alloc, queue);
+      return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
+                       "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: the GPU is lost");
+   }
+#endif
 
    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);

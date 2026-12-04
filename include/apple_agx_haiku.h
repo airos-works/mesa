@@ -24,8 +24,9 @@
 	Differences from Linux, all where Haiku has no equivalent:
 	- No mmap(): APPLE_AGX_HAIKU_NR_MAP_BO clones a buffer into the caller,
 	  and DRM_ASAHI_GEM_MMAP_OFFSET returns 0.
-	- No PRIME (buffers as file descriptors) and no sync files: sync objects
-	  live in the open file only.
+	- Buffers, sync objects and sync files as file descriptors (PRIME,
+	  ABI 3) are descriptors the driver makes itself, without a path (as
+	  Linux' anonymous files): see "Object file descriptors" below.
 	- Buffers are physically contiguous (the GPU's pages are 16 KiB, the
 	  CPU's 4 KiB); a buffer's size is rounded up to 16 KiB.
 	- User time stamps (drm_asahi_timestamps, for timer queries) are not
@@ -59,8 +60,12 @@
 #define APPLE_AGX_HAIKU_NR_VERSION				0x00	// struct drm_version
 #define APPLE_AGX_HAIKU_NR_GEM_CLOSE			0x09	// struct drm_gem_close
 #define APPLE_AGX_HAIKU_NR_GET_CAP				0x0c	// struct drm_get_cap
+#define APPLE_AGX_HAIKU_NR_PRIME_HANDLE_TO_FD	0x2d	// struct drm_prime_handle
+#define APPLE_AGX_HAIKU_NR_PRIME_FD_TO_HANDLE	0x2e	// (ABI 3)
 #define APPLE_AGX_HAIKU_NR_SYNCOBJ_CREATE		0xbf
 #define APPLE_AGX_HAIKU_NR_SYNCOBJ_DESTROY		0xc0
+#define APPLE_AGX_HAIKU_NR_SYNCOBJ_HANDLE_TO_FD	0xc1	// struct drm_syncobj_handle
+#define APPLE_AGX_HAIKU_NR_SYNCOBJ_FD_TO_HANDLE	0xc2	// (ABI 3)
 #define APPLE_AGX_HAIKU_NR_SYNCOBJ_WAIT			0xc3
 #define APPLE_AGX_HAIKU_NR_SYNCOBJ_RESET		0xc4
 #define APPLE_AGX_HAIKU_NR_SYNCOBJ_SIGNAL		0xc5
@@ -78,7 +83,88 @@
 #define APPLE_AGX_HAIKU_NR_STATS		0xe1	// struct apple_agx_haiku_stats
 #define APPLE_AGX_HAIKU_NR_FRAME_BUFFER	0xe2	// struct apple_agx_haiku_frame_buffer
 
-#define APPLE_AGX_HAIKU_ABI_VERSION		2
+#define APPLE_AGX_HAIKU_ABI_VERSION		3
+
+
+/*	Object file descriptors (ABI 3). DRM_IOCTL_PRIME_HANDLE_TO_FD (flags
+	O_CLOEXEC and O_RDWR or O_RDONLY: DRM_CLOEXEC, DRM_RDWR) gives a buffer's
+	file descriptor (a dma-buf's), DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD a sync
+	object's, or with DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE a sync
+	file of its current fence (of "point" with ..._FLAGS_TIMELINE). They are
+	descriptors of the caller's team like any other: dup(), fork() and a
+	unix socket (SCM_RIGHTS) hand them on, close() lets go of them. The
+	FD_TO_HANDLE requests take them back in any open of the device (the
+	same handle for a buffer the open has already), from the caller's own
+	descriptor table only: a team that does not hold the descriptor cannot
+	name what it stands for. DRM_IOCTL_GET_CAP's DRM_CAP_PRIME says that the
+	driver has them (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT).
+
+	Not buffers of a VM (DRM_ASAHI_GEM_VM_PRIVATE) and not the frame buffer
+	(EINVAL). A buffer's memory is freed once no open, descriptor or mapping
+	holds it and every job that could use it is done.
+
+	A buffer's descriptor: lseek(fd, 0, SEEK_END) is its size, fstat()'s
+	st_ino names the buffer; Linux' dma-buf.h requests
+	DMA_BUF_IOCTL_EXPORT_SYNC_FILE and DMA_BUF_IOCTL_IMPORT_SYNC_FILE take
+	fences out of and into its reservation (implicit synchronization, which
+	the driver leaves to user land: it adds no fences of its own);
+	poll()'s POLLIN means no writer is pending, POLLOUT nothing at all.
+	A sync file's: poll()'s POLLIN means signaled; Linux' sync_file.h
+	requests SYNC_IOC_MERGE and SYNC_IOC_FILE_INFO. Their op codes are
+	matched by type and number only (APPLE_AGX_HAIKU_IOC_GROUP() and
+	APPLE_AGX_HAIKU_IOC_NR()), so that Linux' and BSD's encodings of the
+	direction both work; the structures are Linux', below. A sync
+	object's descriptor answers nothing but being imported. */
+
+#define APPLE_AGX_HAIKU_IOC_GROUP(op)		(((op) >> 8) & 0xffu)
+#define APPLE_AGX_HAIKU_IOC_NR(op)			((op) & 0xffu)
+
+#define APPLE_AGX_HAIKU_DMA_BUF_GROUP		'b'		// dma-buf.h
+#define APPLE_AGX_HAIKU_DMA_BUF_SYNC		0		// no-op: memory is coherent
+#define APPLE_AGX_HAIKU_DMA_BUF_SET_NAME	1		// no-op
+#define APPLE_AGX_HAIKU_DMA_BUF_EXPORT_SYNC_FILE 2
+#define APPLE_AGX_HAIKU_DMA_BUF_IMPORT_SYNC_FILE 3
+
+#define APPLE_AGX_HAIKU_SYNC_FILE_GROUP		'>'		// sync_file.h
+#define APPLE_AGX_HAIKU_SYNC_MERGE			3
+#define APPLE_AGX_HAIKU_SYNC_FILE_INFO		4
+
+#define APPLE_AGX_HAIKU_DMA_BUF_SYNC_READ	(1 << 0)
+#define APPLE_AGX_HAIKU_DMA_BUF_SYNC_WRITE	(2 << 0)
+
+// struct dma_buf_export_sync_file, struct dma_buf_import_sync_file
+struct apple_agx_haiku_dma_buf_sync_file {
+	uint32	flags;					// DMA_BUF_SYNC_READ, _WRITE
+	int32	fd;						// out (export), in (import)
+};
+
+// struct sync_merge_data
+struct apple_agx_haiku_sync_merge {
+	char	name[32];
+	int32	fd2;
+	int32	fence;					// out
+	uint32	flags;
+	uint32	pad;
+};
+
+// struct sync_fence_info
+struct apple_agx_haiku_sync_fence_info {
+	char	obj_name[32];
+	char	driver_name[32];
+	int32	status;					// 1 signaled, 0 pending, < 0 failed
+	uint32	flags;
+	uint64	timestamp_ns;
+};
+
+// struct sync_file_info
+struct apple_agx_haiku_sync_file_info {
+	char	name[32];
+	int32	status;
+	uint32	flags;
+	uint32	num_fences;				// in: entries at sync_fence_info (0:
+	uint32	pad;					// only the count); out: the count
+	uint64	sync_fence_info;
+};
 
 
 /*	APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_MAP_BO) replaces
@@ -137,7 +223,9 @@ struct apple_agx_haiku_stats {
 	uint64	deferred_bytes;			// buffer memory waiting for jobs
 	uint32	vm_slots;				// TTB slots bound
 	uint32	frame_buffers;			// frame buffer handles (ABI 2)
-	uint32	reserved[6];
+	uint32	object_fds;				// object file descriptors alive (ABI 3)
+	uint32	shared_buffers;			// buffers exported or imported (ABI 3)
+	uint32	reserved[4];
 };
 
 

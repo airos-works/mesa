@@ -64,13 +64,12 @@ agx_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
    struct agx_device *dev = agx_device(screen);
    int fd = -1;
 
-#ifdef __HAIKU__
-   /* no sync files */
-   (void)dev;
-   return -1;
-#endif
-
    int ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+#ifdef __HAIKU__
+   /* apple_agx before ABI 3 has no sync files */
+   if (ret != 0)
+      return -1;
+#endif
    assert(ret >= 0);
    assert(fd >= 0);
 
@@ -126,8 +125,9 @@ agx_fence_create(struct agx_context *ctx)
    int fd = -1, ret;
 
 #ifdef __HAIKU__
-   /* No sync files on Haiku: the snapshot is a sync object of its own that
-    * the last rendering's fence is transferred into. */
+   /* air/OS: the snapshot is a sync object of its own that the last
+    * rendering's fence is transferred into (no sync file round trip, and
+    * apple_agx before ABI 3 has no sync files). */
    (void)fd;
    struct pipe_fence_handle *fence = calloc(1, sizeof(*fence));
    if (!fence)
@@ -183,16 +183,35 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    int fd = -1, ret;
    assert(!value);
 
-#ifdef __HAIKU__
-   /* no sync files to wait for on the GPU: waited for here */
-   (void)dev; (void)ctx; (void)fd; (void)ret;
-   agx_fence_finish(pctx->screen, pctx, f, OS_TIMEOUT_INFINITE);
-   return;
-#endif
-
    ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+#ifdef __HAIKU__
+   /* apple_agx before ABI 3 has no sync files: waited for here */
+   if (ret != 0) {
+      agx_fence_finish(pctx->screen, pctx, f, OS_TIMEOUT_INFINITE);
+      return;
+   }
+#endif
    assert(!ret);
 
    sync_accumulate("asahi", &ctx->in_sync_fd, fd);
    close(fd);
+}
+
+/* GL_EXT_semaphore: the semaphore is signaled when the context's work so
+ * far is done. That work goes out now, so that the fence of its last
+ * submission is the context's sync object's, which is transferred into the
+ * semaphore's. */
+void
+agx_fence_server_signal(struct pipe_context *pctx,
+                        struct pipe_fence_handle *f, uint64_t value)
+{
+   struct agx_device *dev = agx_device(pctx->screen);
+   struct agx_context *ctx = agx_context(pctx);
+   assert(!value);
+
+   agx_flush_all(ctx, "Semaphore signal");
+
+   ASSERTED int ret =
+      drmSyncobjTransfer(dev->fd, f->syncobj, 0, ctx->syncobj, 0, 0);
+   assert(ret == 0);
 }

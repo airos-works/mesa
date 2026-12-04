@@ -231,6 +231,22 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
       return false;
    }
 
+#if DETECT_OS_HAIKU
+   /* air/OS: an image in memory that leaves the device may be taken in by
+    * the asahi GL driver (GL_EXT_memory_object), which cannot know this
+    * image's usage: such images are not compressed, so that both lay them
+    * out from their size and format alone (agx_resource_from_memobj()).
+    * (From a list of DRM format modifiers the compressed one is not taken
+    * then; an explicit one says what it is itself.)
+    */
+   const VkExternalMemoryImageCreateInfo *external =
+      vk_find_struct_const(pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+   if (external != NULL && external->handleTypes != 0) {
+      perf_debug_dev(dev, "No compression: external memory");
+      return false;
+   }
+#endif
+
    /* Image compression is not (yet?) supported with host image copies,
     * although the vendor driver does support something similar if I recall.
     * Compression is not supported in hardware for storage images or mutable

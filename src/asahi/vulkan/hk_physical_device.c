@@ -38,11 +38,12 @@
 #include <sys/sysmacros.h>
 #endif
 
-/* Haiku (apple_agx): no file descriptors for buffers or sync objects (no
- * PRIME, no sync files) and no DRM device nodes, so none of the extensions
- * that hand them out or take them in.
+/* Haiku (apple_agx): file descriptors for buffers and sync objects (PRIME,
+ * sync files) are there from ABI 3 of apple_agx_haiku.h on, which
+ * DRM_CAP_PRIME says (haiku_agx_has_prime()); without them none of the
+ * extensions that hand them out or take them in.
  */
-#define HK_HAVE_FDS (!DETECT_OS_HAIKU)
+#define HK_HAVE_FDS have_fds
 
 static uint32_t
 hk_get_vk_version()
@@ -56,7 +57,7 @@ hk_get_vk_version()
 }
 
 static void
-hk_get_device_extensions(const struct hk_instance *instance,
+hk_get_device_extensions(const struct hk_instance *instance, bool have_fds,
                          struct vk_device_extension_table *ext)
 {
    *ext = (struct vk_device_extension_table){
@@ -1222,7 +1223,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       &dispatch_table, &wsi_physical_device_entrypoints, false);
 
    struct vk_device_extension_table supported_extensions;
-   hk_get_device_extensions(instance, &supported_extensions);
+#if DETECT_OS_HAIKU
+   bool have_fds = haiku_agx_has_prime(fd);
+#else
+   bool have_fds = true;
+#endif
+   hk_get_device_extensions(instance, have_fds, &supported_extensions);
 
    struct vk_features supported_features;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,

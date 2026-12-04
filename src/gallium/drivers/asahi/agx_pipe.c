@@ -229,6 +229,108 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    return prsc;
 }
 
+/* GL_EXT_memory_object(_fd): memory of another API or process (a Vulkan
+ * allocation's file descriptor), and textures and buffers in it. The layout
+ * follows from the template alone, as honeykrisp's of an image with external
+ * memory does: linear for GL_LINEAR_TILING_EXT, else GPU-tiled and never
+ * compressed (honeykrisp does not compress such images on air/OS).
+ */
+struct agx_memory_object {
+   struct pipe_memory_object base;
+   struct agx_bo *bo;
+};
+
+static struct pipe_memory_object *
+agx_memobj_create_from_handle(struct pipe_screen *pscreen,
+                              struct winsys_handle *whandle, bool dedicated)
+{
+   struct agx_device *dev = agx_device(pscreen);
+   if (whandle->type != WINSYS_HANDLE_TYPE_FD)
+      return NULL;
+
+   struct agx_memory_object *memobj = CALLOC_STRUCT(agx_memory_object);
+   if (!memobj)
+      return NULL;
+
+   memobj->bo = agx_bo_import(dev, whandle->handle);
+   if (!memobj->bo) {
+      FREE(memobj);
+      return NULL;
+   }
+
+   memobj->base.dedicated = dedicated;
+   return &memobj->base;
+}
+
+static void
+agx_memobj_destroy(struct pipe_screen *pscreen,
+                   struct pipe_memory_object *pmemobj)
+{
+   struct agx_memory_object *memobj = (struct agx_memory_object *)pmemobj;
+   agx_bo_unreference(agx_device(pscreen), memobj->bo);
+   FREE(memobj);
+}
+
+static struct pipe_resource *
+agx_resource_from_memobj(struct pipe_screen *pscreen,
+                         const struct pipe_resource *templat,
+                         struct pipe_memory_object *pmemobj, uint64_t offset)
+{
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_memory_object *memobj = (struct agx_memory_object *)pmemobj;
+
+   /* separate stencil (u_transfer_helper) is not for shared memory */
+   if (util_format_is_depth_and_stencil(templat->format))
+      return NULL;
+
+   struct agx_resource *rsc = CALLOC_STRUCT(agx_resource);
+   if (!rsc)
+      return NULL;
+
+   struct pipe_resource *prsc = &rsc->base;
+   *prsc = *templat;
+   pipe_reference_init(&prsc->reference, 1);
+   prsc->screen = pscreen;
+   prsc->bind |= PIPE_BIND_SHARED;
+
+   bool linear = templat->target == PIPE_BUFFER ||
+                 (templat->bind & PIPE_BIND_LINEAR);
+   rsc->modifier =
+      linear ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_APPLE_GPU_TILED;
+
+   agx_resource_setup(dev, rsc);
+
+   /* as honeykrisp's images (hk_image.c) */
+   rsc->layout.writeable_image = true;
+   rsc->layout.renderable = true;
+
+   if (offset != 0) {
+      /* only a linear resource can start elsewhere than at the start */
+      if (!linear) {
+         FREE(rsc);
+         return NULL;
+      }
+      rsc->layout.level_offsets_B[0] = offset;
+   }
+
+   ail_make_miptree(&rsc->layout);
+
+   if (rsc->layout.size_B > memobj->bo->size ||
+       offset > memobj->bo->size - rsc->layout.size_B) {
+      FREE(rsc);
+      return NULL;
+   }
+
+   rsc->bo = memobj->bo;
+   agx_bo_reference(rsc->bo);
+
+   if (prsc->target == PIPE_BUFFER)
+      util_range_init(&rsc->valid_buffer_range);
+
+   agx_resource_debug(rsc, "Memory object: ");
+   return prsc;
+}
+
 static bool
 agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
                         struct pipe_resource *pt, struct winsys_handle *handle,
@@ -1857,6 +1959,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->create_fence_fd = agx_create_fence_fd;
    pctx->fence_server_sync = agx_fence_server_sync;
+   pctx->fence_server_signal = agx_fence_server_signal;
 
    pctx->get_device_reset_status = asahi_get_device_reset_status;
 
@@ -2077,6 +2180,16 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->primitive_restart_fixed_index = true;
    caps->anisotropic_filter = true;
    caps->native_fence_fd = true;
+
+   /* GL_EXT_memory_object_fd, GL_EXT_semaphore_fd: buffers and sync objects
+    * as file descriptors (air/OS: apple_agx's ABI 3, DRM_CAP_PRIME) */
+#ifdef __HAIKU__
+   bool fds = haiku_agx_has_prime(agx_device(pscreen)->fd);
+#else
+   bool fds = !agx_device(pscreen)->is_virtio;
+#endif
+   caps->memobj = fds;
+   caps->fence_signal = fds;
    caps->texture_barrier = true;
 
    /* Timer resolution is the length of a single tick in nanos */
@@ -2510,6 +2623,9 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->is_dmabuf_modifier_supported = agx_is_dmabuf_modifier_supported;
    screen->context_create = agx_create_context;
    screen->resource_from_handle = agx_resource_from_handle;
+   screen->memobj_create_from_handle = agx_memobj_create_from_handle;
+   screen->memobj_destroy = agx_memobj_destroy;
+   screen->resource_from_memobj = agx_resource_from_memobj;
    screen->resource_get_handle = agx_resource_get_handle;
    screen->resource_get_param = agx_resource_get_param;
    screen->resource_create_with_modifiers = agx_resource_create_with_modifiers;

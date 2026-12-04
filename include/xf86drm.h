@@ -25,10 +25,15 @@
  * Sync object wait timeouts are absolute CLOCK_MONOTONIC nanoseconds, as on
  * Linux (on Haiku that is system_time() * 1000); INT64_MAX waits for good.
  *
- * There are no file descriptors for buffers or sync objects (no PRIME, no
- * sync files): those functions fail with EOPNOTSUPP. The asahi driver only
- * reaches them for buffers shared with another process or API, which
- * nothing on air/OS does yet.
+ * Buffers, sync objects and sync files as file descriptors (PRIME, ABI 3
+ * of apple_agx_haiku.h) are descriptors apple_agx makes itself: they pass
+ * between processes as any other (SCM_RIGHTS) and are imported from the
+ * caller's own table. A buffer's descriptor answers lseek(SEEK_END) with
+ * its size and dma-buf.h's EXPORT/IMPORT_SYNC_FILE, a sync file poll() and
+ * sync_file.h's requests: those requests (anything that is not DRM's, type
+ * 'd') go to the descriptor as they are. The PRIME and syncobj descriptor
+ * functions return 0 or -1 with errno set, as libdrm's do. A kernel before
+ * ABI 3 does not answer DRM_CAP_PRIME (haiku_agx_has_prime()).
  */
 #ifndef __HAIKU__
 /* everywhere else (the host tools' build, for one): the real libdrm */
@@ -77,8 +82,11 @@ typedef struct _drmVersion {
 static inline int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
-   int ret = ioctl(fd, APPLE_AGX_HAIKU_OP(request & 0xff), arg,
-                   (size_t)IOCPARM_LEN(request));
+   /* dma-buf.h's and sync_file.h's requests go to buffer and sync file
+    * descriptors unchanged (apple_agx matches their type and number) */
+   unsigned long op = ((request >> 8) & 0xff) == DRM_IOCTL_BASE
+      ? APPLE_AGX_HAIKU_OP(request & 0xff) : request;
+   int ret = ioctl(fd, op, arg, (size_t)IOCPARM_LEN(request));
    return ret < 0 ? -1 : 0;
 }
 
@@ -265,56 +273,91 @@ drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
    return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &args) != 0 ? -errno : 0;
 }
 
-/* no sync files and no PRIME on Haiku yet */
+/* Sync objects and buffers as file descriptors (ABI 3): libdrm's */
 static inline int
 drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 {
-   (void)fd; (void)handle;
-   *sync_file_fd = -1;
-   return -EOPNOTSUPP;
+   struct drm_syncobj_handle args;
+   memset(&args, 0, sizeof(args));
+   args.handle = handle;
+   args.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE;
+   args.fd = -1;
+   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &args);
+   if (ret)
+      return ret;
+   *sync_file_fd = args.fd;
+   return 0;
 }
 
 static inline int
 drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
 {
-   (void)fd; (void)handle; (void)sync_file_fd;
-   return -EOPNOTSUPP;
+   struct drm_syncobj_handle args;
+   memset(&args, 0, sizeof(args));
+   args.handle = handle;
+   args.flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE;
+   args.fd = sync_file_fd;
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &args);
 }
 
 static inline int
 drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
 {
-   (void)fd; (void)obj_fd; (void)handle;
-   return -EOPNOTSUPP;
+   struct drm_syncobj_handle args;
+   memset(&args, 0, sizeof(args));
+   args.fd = obj_fd;
+   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &args);
+   if (ret)
+      return ret;
+   *handle = args.handle;
+   return 0;
 }
 
 static inline int
 drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd)
 {
-   (void)fd; (void)handle;
-   *obj_fd = -1;
-   return -EOPNOTSUPP;
+   struct drm_syncobj_handle args;
+   memset(&args, 0, sizeof(args));
+   args.handle = handle;
+   args.fd = -1;
+   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &args);
+   if (ret)
+      return ret;
+   *obj_fd = args.fd;
+   return 0;
 }
 
 static inline int
 drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
-   (void)fd; (void)prime_fd; (void)handle;
-   errno = EOPNOTSUPP;
-   return -1;
+   struct drm_prime_handle args;
+   memset(&args, 0, sizeof(args));
+   args.fd = prime_fd;
+   int ret = drmIoctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &args);
+   if (ret)
+      return ret;
+   *handle = args.handle;
+   return 0;
 }
 
 static inline int
 drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
 {
-   (void)fd; (void)handle; (void)flags;
-   *prime_fd = -1;
-   errno = EOPNOTSUPP;
-   return -1;
+   struct drm_prime_handle args;
+   memset(&args, 0, sizeof(args));
+   args.handle = handle;
+   args.flags = flags;
+   args.fd = -1;
+   int ret = drmIoctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &args);
+   if (ret)
+      return ret;
+   *prime_fd = args.fd;
+   return 0;
 }
 
 /* DRM_IOCTL_GET_CAP: apple_agx answers DRM_CAP_SYNCOBJ and
- * DRM_CAP_SYNCOBJ_TIMELINE (1), EINVAL for the others */
+ * DRM_CAP_SYNCOBJ_TIMELINE (1), DRM_CAP_PRIME (import and export, ABI 3),
+ * EINVAL for the others */
 static inline int
 drmGetCap(int fd, uint64_t capability, uint64_t *value)
 {
@@ -326,6 +369,17 @@ drmGetCap(int fd, uint64_t capability, uint64_t *value)
       return -errno;
    *value = cap.value;
    return 0;
+}
+
+/* whether the kernel driver has buffers and sync objects as file
+ * descriptors (ABI 3) */
+static inline bool
+haiku_agx_has_prime(int fd)
+{
+   uint64_t value = 0;
+   return drmGetCap(fd, DRM_CAP_PRIME, &value) == 0
+      && (value & (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT))
+         == (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT);
 }
 
 /* Devices (the Vulkan driver finds its GPU through these): one platform

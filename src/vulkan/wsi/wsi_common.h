@@ -262,6 +262,7 @@ struct wsi_device {
    /* wsi_common_haiku_direct.c */
    WSI_CB(CmdBindPipeline);
    WSI_CB(CmdDispatch);
+   WSI_CB(CmdDispatchIndirect);
    WSI_CB(CmdPushConstants);
    WSI_CB(CreateComputePipelines);
    WSI_CB(CreatePipelineLayout);

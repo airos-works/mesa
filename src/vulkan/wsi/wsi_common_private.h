@@ -289,8 +289,10 @@ void
 wsi_haiku_direct_destroy(struct wsi_haiku_direct *direct);
 
 /* Before a present's submission: whether the image goes into the screen
- * too; then *cmd is to be submitted after the image's blit, and the window
- * is held where it is until wsi_haiku_direct_submitted(). */
+ * too; then *cmd, which blits the image as its blit command buffer does and
+ * copies it into the screen, is submitted instead of the blit command
+ * buffer, and the window is held where it is until
+ * wsi_haiku_direct_submitted(). */
 bool
 wsi_haiku_direct_begin(struct wsi_haiku_direct *direct,
                        struct wsi_image *image, uint32_t image_index,
@@ -303,6 +305,15 @@ wsi_haiku_direct_submitted(struct wsi_haiku_direct *direct, bool submitted);
  * way, then tells the server the copies are done. */
 void
 wsi_haiku_direct_done(struct wsi_haiku_direct *direct, VkFence fence);
+
+/* wsi_common.c: an image's blit into its buffer, as its blit command buffer
+ * records it */
+void
+wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
+                             const struct wsi_device *wsi,
+                             const struct wsi_image_info *info,
+                             struct wsi_image *image,
+                             uint32_t qfi);
 #endif
 
 bool

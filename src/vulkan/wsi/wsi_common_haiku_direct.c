@@ -57,6 +57,9 @@
 #define MAX_GRID_X 32768
 #define MAX_COPIES HAIKU_WL_DIRECT_MAX_RECTS
 #define PARAMS_SLOT_BYTES 4096
+/* the dispatch's size (VkDispatchIndirectCommand), at the end of a slot: the
+ * command buffers are recorded once and only the parameters change */
+#define INDIRECT_OFFSET (PARAMS_SLOT_BYTES - 16)
 
 enum copy_format { FORMAT_BGRA8888 = 0, FORMAT_RGB30 = 1 };
 
@@ -85,7 +88,7 @@ static_assert(sizeof(struct copy_header) == 32, "two vec4 of header");
 static_assert(sizeof(struct copy_entry) == 48, "three vec4 a copy");
 static_assert(offsetof(struct copy_entry, first_group) == FIRST_GROUP_OFFSET,
               "the binary search's field");
-static_assert(HEADER_BYTES + MAX_COPIES * ENTRY_BYTES <= PARAMS_SLOT_BYTES,
+static_assert(HEADER_BYTES + MAX_COPIES * ENTRY_BYTES <= INDIRECT_OFFSET,
               "the copies fit a slot");
 
 /* push constants: where the parameters, the frame and the screen are */
@@ -95,12 +98,14 @@ struct push {
 
 struct direct_image {
    VkCommandBuffer cmd;
+   bool recorded;
    VkBuffer source;
    VkDeviceAddress source_address;
 };
 
 struct wsi_haiku_direct {
    const struct wsi_device *wsi;
+   const struct wsi_image_info *image_info;
    VkDevice device;
    const VkAllocationCallbacks *alloc;
    const struct haiku_wl_direct_api *api;
@@ -435,7 +440,8 @@ create_address_buffer(struct wsi_haiku_direct *direct, VkDeviceMemory memory,
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = size,
       .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    };
    VkResult result = wsi->CreateBuffer(direct->device, &info, direct->alloc,
@@ -512,6 +518,7 @@ wsi_haiku_direct_create(struct wsi_swapchain *chain, void *wl_display,
    if (direct == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    direct->wsi = wsi;
+   direct->image_info = &chain->image_info;
    direct->device = chain->device;
    direct->alloc = &chain->alloc;
    direct->api = api;
@@ -744,6 +751,13 @@ fill_params(struct wsi_haiku_direct *direct, uint32_t image_index,
       total_groups += groups_x * DIV_ROUND_UP(c[3], BLOCK_HEIGHT);
    }
    const uint32_t grid_x = MIN2(MAX2(total_groups, 1), MAX_GRID_X);
+   VkDispatchIndirectCommand *dispatch =
+      (VkDispatchIndirectCommand *)(slot + INDIRECT_OFFSET);
+   *dispatch = (VkDispatchIndirectCommand) {
+      .x = grid_x,
+      .y = DIV_ROUND_UP(MAX2(total_groups, 1), grid_x),
+      .z = 1,
+   };
    *header = (struct copy_header) {
       .count = count,
       .grid_x = grid_x,
@@ -759,23 +773,32 @@ fill_params(struct wsi_haiku_direct *direct, uint32_t image_index,
 
 
 static bool
-record(struct wsi_haiku_direct *direct, uint32_t image_index,
+record(struct wsi_haiku_direct *direct, struct wsi_image *image,
+       uint32_t image_index, uint32_t queue_family_index,
        uint32_t total_groups)
 {
    const struct wsi_device *wsi = direct->wsi;
    struct direct_image *di = &direct->images[image_index];
    VkCommandBuffer cmd = di->cmd;
 
-   if (wsi->ResetCommandBuffer(cmd, 0) != VK_SUCCESS)
-      return false;
+   /* Recorded once: what changes from frame to frame (the copies, the
+    * dispatch's size) is in the image's parameter slot. Recording anew each
+    * frame cost the presenting thread 0.3 ms (honeykrisp's command buffer
+    * memory). */
+   if (di->recorded)
+      return true;
+   (void)total_groups;
    const VkCommandBufferBeginInfo begin = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
    };
    if (wsi->BeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
       return false;
 
-   /* the blit's writes (the command buffer before this one) */
+   /* the image into its buffer, as the blit command buffer does */
+   wsi_cmd_blit_image_to_buffer(cmd, wsi, direct->image_info, image,
+                                queue_family_index);
+
+   /* the blit's writes */
    const VkMemoryBarrier before = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -793,8 +816,9 @@ record(struct wsi_haiku_direct *direct, uint32_t image_index,
    };
    wsi->CmdPushConstants(cmd, direct->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                          sizeof(push), &push);
-   const uint32_t grid_x = MIN2(total_groups, MAX_GRID_X);
-   wsi->CmdDispatch(cmd, grid_x, DIV_ROUND_UP(total_groups, grid_x), 1);
+   wsi->CmdDispatchIndirect(cmd, direct->params_buffer,
+                            (VkDeviceSize)image_index * PARAMS_SLOT_BYTES +
+                            INDIRECT_OFFSET);
 
    /* out of the GPU's caches before the fence signals: the display reads
     * the frame buffer */
@@ -807,7 +831,8 @@ record(struct wsi_haiku_direct *direct, uint32_t image_index,
                            VK_PIPELINE_STAGE_HOST_BIT, 0,
                            1, &after, 0, NULL, 0, NULL);
 
-   return wsi->EndCommandBuffer(cmd) == VK_SUCCESS;
+   di->recorded = wsi->EndCommandBuffer(cmd) == VK_SUCCESS;
+   return di->recorded;
 }
 
 
@@ -849,7 +874,8 @@ wsi_haiku_direct_begin(struct wsi_haiku_direct *direct,
        && prepare_image(direct, image, image_index, queue_family_index)
        && target.front_bytes_per_row == direct->front.bytes_per_row)
       total_groups = fill_params(direct, image_index, &target);
-   if (total_groups == 0 || !record(direct, image_index, total_groups)) {
+   if (total_groups == 0 ||
+       !record(direct, image, image_index, queue_family_index, total_groups)) {
       direct->api->presented(direct->handle, HAIKU_WL_DIRECT_NOT_PRESENTED);
       direct->not_presented++;
       return false;

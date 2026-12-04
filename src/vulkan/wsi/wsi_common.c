@@ -215,6 +215,7 @@ wsi_device_init(struct wsi_device *wsi,
 #ifdef __HAIKU__
    WSI_GET_CB(CmdBindPipeline);
    WSI_GET_CB(CmdDispatch);
+   WSI_GET_CB(CmdDispatchIndirect);
    WSI_GET_CB(CmdPushConstants);
    WSI_GET_CB(CreateComputePipelines);
    WSI_GET_CB(CreatePipelineLayout);
@@ -1608,14 +1609,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
     * the per-image semaphores and fences with the blit.
     */
    {
-#ifdef __HAIKU__
-      /* a blit and a copy into the screen (wsi_common_haiku_direct.c) */
-      STACK_ARRAY(VkCommandBufferSubmitInfo, blit_command_buffer_infos,
-                  2 * pPresentInfo->swapchainCount);
-#else
       STACK_ARRAY(VkCommandBufferSubmitInfo, blit_command_buffer_infos,
                   pPresentInfo->swapchainCount);
-#endif
       STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
                   pPresentInfo->swapchainCount *
                   ARRAY_SIZE(image_signal_infos[0].semaphore_infos));
@@ -1662,19 +1657,22 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          }
 
          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+#ifdef __HAIKU__
+            /* The blit and a copy into the screen in one command buffer
+             * (wsi_common_haiku_direct.c): one submission to the kernel
+             * where two cost twice the time in it. */
+            if (swapchain->haiku_direct != NULL &&
+                wsi_haiku_direct_begin(swapchain->haiku_direct, image,
+                                       image_index, queue->queue_family_index,
+                                       &blit_command_buffer_infos[blit_count])) {
+               blit_count++;
+            } else
+#endif
             blit_command_buffer_infos[blit_count++] = (VkCommandBufferSubmitInfo) {
                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
                .commandBuffer =
                   image->blit.cmd_buffers[queue->queue_family_index],
             };
-#ifdef __HAIKU__
-            /* the frame from the blit's buffer into the screen as well */
-            if (swapchain->haiku_direct != NULL &&
-                wsi_haiku_direct_begin(swapchain->haiku_direct, image,
-                                       image_index, queue->queue_family_index,
-                                       &blit_command_buffer_infos[blit_count]))
-               blit_count++;
-#endif
          }
 
          for (uint32_t j = 0; j < image_signal_infos[i].semaphore_count; j++) {
@@ -2152,7 +2150,10 @@ wsi_label_cmd_buffer(const struct wsi_device *wsi, VkDevice device, VkCommandBuf
    wsi->SetDebugUtilsObjectNameEXT(device, &name_info);
 }
 
-static void
+#ifndef __HAIKU__
+static
+#endif
+void
 wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
                              const struct wsi_device *wsi,
                              const struct wsi_image_info *info,

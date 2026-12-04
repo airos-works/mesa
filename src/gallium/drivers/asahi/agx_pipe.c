@@ -27,6 +27,7 @@
 #include "pipe/p_state.h"
 #include "util/bitscan.h"
 #include "util/format/u_format.h"
+#include "util/libsync.h"
 #include "util/format/u_formats.h"
 #include "util/half_float.h"
 #include "util/macros.h"
@@ -925,6 +926,21 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
     * pipe_caps.map_unsynchronized_thread_safe.
     */
    assert(!(usage & PIPE_MAP_UNSYNCHRONIZED));
+
+   /* Waits the GPU would do at the next submission (fence_server_sync():
+    * GL_EXT_semaphore, native fences) are the CPU's here; and a buffer
+    * shared with another process or API has the fences of its reservation
+    * (implicit sync) to wait for.
+    */
+   if (ctx->in_sync_fd >= 0)
+      sync_wait(ctx->in_sync_fd, -1);
+   if ((rsrc->bo->flags & AGX_BO_SHARED) && rsrc->bo->prime_fd >= 0) {
+      int fd = agx_export_sync_file(agx_device(ctx->base.screen), rsrc->bo);
+      if (fd >= 0) {
+         sync_wait(fd, -1);
+         close(fd);
+      }
+   }
 
    /* Reading or writing from the CPU requires syncing writers. */
    agx_sync_writer(ctx, rsrc, "Unsynchronized CPU transfer");

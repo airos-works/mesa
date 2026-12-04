@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="haiku_shm_area_v1">
+  <copyright>
+    Copyright 2026, air/OS. Distributed under the terms of the MIT License.
+  </copyright>
+
+  <interface name="haiku_shm_area_v1" version="1">
+    <description summary="shared memory pools over areas of the client's team">
+      Haiku's in-process Wayland server runs in its client's team, so a
+      wl_shm_pool can be an area of the team the client already has its
+      pixels in: a GPU buffer its Vulkan driver mapped, for one. The server
+      then draws from that memory without the client copying each frame into
+      a file mapping first.
+
+      The server clones the area; the client may delete its own after the
+      pool is made. The pool's buffers are wl_shm buffers in every other way.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the object; its pools stay"/>
+    </request>
+
+    <enum name="error">
+      <entry name="invalid_area" value="0"
+        summary="the area is not the client's, or is smaller than offset + size"/>
+    </enum>
+
+    <request name="create_pool">
+      <description summary="a wl_shm_pool over part of an area">
+        A pool of size bytes from offset bytes into the area area (an area_id
+        of the client's team).
+      </description>
+      <arg name="id" type="new_id" interface="wl_shm_pool"/>
+      <arg name="area" type="int"/>
+      <arg name="offset" type="uint"/>
+      <arg name="size" type="int"/>
+    </request>
+  </interface>
+</protocol>

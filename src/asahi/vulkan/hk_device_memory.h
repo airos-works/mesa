@@ -27,5 +27,12 @@ struct hk_device_memory {
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
 
+#ifdef __HAIKU__
+struct wsi_haiku_frame_buffer;
+VkResult hk_haiku_frame_buffer_memory(VkDevice device,
+                                      struct wsi_haiku_frame_buffer *info,
+                                      VkDeviceMemory *pMem);
+#endif
+
 extern const VkExternalMemoryProperties hk_opaque_fd_mem_props;
 extern const VkExternalMemoryProperties hk_dma_buf_mem_props;

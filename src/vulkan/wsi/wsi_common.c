@@ -212,6 +212,17 @@ wsi_device_init(struct wsi_device *wsi,
    WSI_GET_CB(UnmapMemory);
    if (wsi->khr_present_wait)
       WSI_GET_CB(WaitSemaphores);
+#ifdef __HAIKU__
+   WSI_GET_CB(CmdBindPipeline);
+   WSI_GET_CB(CmdDispatch);
+   WSI_GET_CB(CmdPushConstants);
+   WSI_GET_CB(CreateComputePipelines);
+   WSI_GET_CB(CreatePipelineLayout);
+   WSI_GET_CB(DestroyPipeline);
+   WSI_GET_CB(DestroyPipelineLayout);
+   WSI_GET_CB(GetBufferDeviceAddress);
+   WSI_GET_CB(ResetCommandBuffer);
+#endif
 #undef WSI_GET_CB
 
 #if defined(VK_USE_PLATFORM_XCB_KHR)
@@ -1597,8 +1608,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
     * the per-image semaphores and fences with the blit.
     */
    {
+#ifdef __HAIKU__
+      /* a blit and a copy into the screen (wsi_common_haiku_direct.c) */
+      STACK_ARRAY(VkCommandBufferSubmitInfo, blit_command_buffer_infos,
+                  2 * pPresentInfo->swapchainCount);
+#else
       STACK_ARRAY(VkCommandBufferSubmitInfo, blit_command_buffer_infos,
                   pPresentInfo->swapchainCount);
+#endif
       STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
                   pPresentInfo->swapchainCount *
                   ARRAY_SIZE(image_signal_infos[0].semaphore_infos));
@@ -1650,6 +1667,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                .commandBuffer =
                   image->blit.cmd_buffers[queue->queue_family_index],
             };
+#ifdef __HAIKU__
+            /* the frame from the blit's buffer into the screen as well */
+            if (swapchain->haiku_direct != NULL &&
+                wsi_haiku_direct_begin(swapchain->haiku_direct, image,
+                                       image_index, queue->queue_family_index,
+                                       &blit_command_buffer_infos[blit_count]))
+               blit_count++;
+#endif
          }
 
          for (uint32_t j = 0; j < image_signal_infos[i].semaphore_count; j++) {
@@ -1671,6 +1696,15 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       };
       VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
                                                     fence_count, fences);
+#ifdef __HAIKU__
+      /* lets go of the windows held since wsi_haiku_direct_begin() */
+      for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+         VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+         if (swapchain->haiku_direct != NULL)
+            wsi_haiku_direct_submitted(swapchain->haiku_direct,
+                                       result == VK_SUCCESS);
+      }
+#endif
       if (result != VK_SUCCESS) {
          /* If this failed, everything failed */
          for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
@@ -1795,6 +1829,16 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          wsi->set_memory_ownership(swapchain->device, mem, false);
       }
    }
+
+#ifdef __HAIKU__
+   /* the copies into the screen landed (or never will): the windows may move */
+   for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+      VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+      if (swapchain->haiku_direct != NULL)
+         wsi_haiku_direct_done(swapchain->haiku_direct,
+                               swapchain->fences[pPresentInfo->pImageIndices[i]]);
+   }
+#endif
 
    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
       if (pPresentInfo->pResults != NULL)

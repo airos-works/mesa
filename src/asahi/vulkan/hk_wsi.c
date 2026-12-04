@@ -6,6 +6,7 @@
  */
 #include "hk_wsi.h"
 #include "hk_instance.h"
+#include "hk_device_memory.h"
 #include "wsi_common.h"
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -30,6 +31,10 @@ hk_init_wsi(struct hk_physical_device *pdev)
 
    pdev->wsi_device.supports_scanout = false;
    pdev->wsi_device.supports_modifiers = true;
+#ifdef __HAIKU__
+   /* Vulkan windows straight into the screen (wsi_common_haiku_direct.c) */
+   pdev->wsi_device.haiku_frame_buffer_memory = hk_haiku_frame_buffer_memory;
+#endif
 
    pdev->vk.wsi_device = &pdev->wsi_device;
 

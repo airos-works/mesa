@@ -158,6 +158,67 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    return VK_SUCCESS;
 }
 
+#ifdef __HAIKU__
+#include <apple_agx_haiku.h>
+#include "wsi_common.h"
+
+/* air/OS: the boot frame buffer (the screen app_server draws on) as device
+ * memory, for the Wayland WSI's presents into the screen
+ * (wsi_common_haiku_direct.c). apple_agx hands it out as a buffer object;
+ * it is never mapped for the processor here, nor freed. */
+VkResult
+hk_haiku_frame_buffer_memory(VkDevice device,
+                             struct wsi_haiku_frame_buffer *info,
+                             VkDeviceMemory *pMem)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+
+   struct apple_agx_haiku_frame_buffer fb;
+   struct agx_bo *bo = agx_bo_import_haiku_frame_buffer(&dev->dev, &fb);
+   if (bo == NULL)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   /* a device-local type: the memory is the GPU's to write */
+   uint32_t type_index = 0;
+   for (uint32_t t = 0; t < pdev->mem_type_count; t++) {
+      if (pdev->mem_types[t].propertyFlags &
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+         type_index = t;
+         break;
+      }
+   }
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bo->size,
+      .memoryTypeIndex = type_index,
+   };
+   struct hk_device_memory *mem =
+      vk_device_memory_create(&dev->vk, &alloc_info, NULL, sizeof(*mem));
+   if (mem == NULL) {
+      agx_bo_unreference(&dev->dev, bo);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   mem->bo = bo;
+   mem->map = NULL;
+
+   /* hk_FreeMemory() takes it off the heap again */
+   const VkMemoryType *type = &pdev->mem_types[type_index];
+   p_atomic_add(&pdev->mem_heaps[type->heapIndex].used, bo->size);
+
+   *info = (struct wsi_haiku_frame_buffer){
+      .size = bo->size,
+      .offset = fb.offset,
+      .width = fb.width,
+      .height = fb.height,
+      .bytes_per_row = fb.bytes_per_row,
+      .depth = fb.depth,
+   };
+   *pMem = hk_device_memory_to_handle(mem);
+   return VK_SUCCESS;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                   const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem)

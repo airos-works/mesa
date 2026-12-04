@@ -24,6 +24,14 @@ if with_platform_wayland
   links_vulkan_wsi += libloader_wayland_helper
   files_vulkan_wsi += wp_files['linux-drm-syncobj-v1']
   files_vulkan_wsi += wp_files['color-management-v1']
+  if host_machine.system() == 'haiku'
+    # the in-process Wayland server's pools over areas, and presents of
+    # direct windows into the screen
+    files_vulkan_wsi += mod_wl.scan_xml(files('haiku-shm-area-v1.xml'),
+                                        include_core_only : false)
+    files_vulkan_wsi += files('wsi_common_haiku_direct.c')
+    platform_deps += idep_nir_headers
+  endif
 endif
 
 if with_platform_windows

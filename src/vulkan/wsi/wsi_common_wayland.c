@@ -48,6 +48,10 @@
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "tearing-control-v1-client-protocol.h"
 #include "color-management-v1-client-protocol.h"
+#ifdef __HAIKU__
+#include <OS.h>
+#include "haiku-shm-area-v1-client-protocol.h"
+#endif
 
 #include <util/cnd_monotonic.h>
 #include <util/compiler.h>
@@ -112,6 +116,10 @@ struct wsi_wl_display {
    struct wl_event_queue *queue;
 
    struct wl_shm *wl_shm;
+#ifdef __HAIKU__
+   /* the in-process server's pools over areas of the team */
+   struct haiku_shm_area_v1 *haiku_shm_area;
+#endif
    struct zwp_linux_dmabuf_v1 *wl_dmabuf;
    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
    struct wp_tearing_control_manager_v1 *tearing_control_manager;
@@ -177,6 +185,11 @@ enum wsi_wl_buffer_type {
    WSI_WL_BUFFER_NATIVE,
    WSI_WL_BUFFER_GPU_SHM,
    WSI_WL_BUFFER_SHM_MEMCPY,
+#ifdef __HAIKU__
+   /* Haiku: the buffer the GPU blits into, mapped into the team (an area),
+    * is the wl_shm buffer (haiku_shm_area_v1): no copy */
+   WSI_WL_BUFFER_HAIKU_AREA,
+#endif
 };
 
 struct wsi_wl_surface {
@@ -1421,6 +1434,12 @@ registry_handle_global(void *data, struct wl_registry *registry,
       display->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
       wl_shm_add_listener(display->wl_shm, &shm_listener, display);
    }
+#ifdef __HAIKU__
+   if (!display->sw && strcmp(interface, haiku_shm_area_v1_interface.name) == 0) {
+      display->haiku_shm_area =
+         wl_registry_bind(registry, name, &haiku_shm_area_v1_interface, 1);
+   }
+#endif
    if (!display->sw) {
       if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3) {
          display->wl_dmabuf =
@@ -1491,6 +1510,10 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
 
    if (display->wl_shm)
       wl_shm_destroy(display->wl_shm);
+#ifdef __HAIKU__
+   if (display->haiku_shm_area)
+      haiku_shm_area_v1_destroy(display->haiku_shm_area);
+#endif
    if (display->wl_syncobj)
       wp_linux_drm_syncobj_manager_v1_destroy(display->wl_syncobj);
    if (display->wl_dmabuf)
@@ -3290,6 +3313,37 @@ wsi_wl_image_init(struct wsi_wl_swapchain *chain,
       break;
    }
 
+#ifdef __HAIKU__
+   case WSI_WL_BUFFER_HAIKU_AREA: {
+      /* the blit's buffer as the processor has it: an area of the team */
+      area_info info;
+      const area_id area = image->base.cpu_map != NULL
+                         ? area_for(image->base.cpu_map) : B_BAD_VALUE;
+      const uint64_t size = (uint64_t)image->base.row_pitches[0] *
+                            chain->extent.height;
+      if (area < 0 || get_area_info(area, &info) != B_OK ||
+          (uint8_t *)image->base.cpu_map < (uint8_t *)info.address ||
+          (uint8_t *)image->base.cpu_map - (uint8_t *)info.address + size > info.size ||
+          size > INT32_MAX) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail_image;
+      }
+      struct wl_shm_pool *pool =
+         haiku_shm_area_v1_create_pool(display->haiku_shm_area, area,
+                                       (uint8_t *)image->base.cpu_map -
+                                       (uint8_t *)info.address, (int32_t)size);
+      wl_proxy_set_queue((struct wl_proxy *)pool, display->queue);
+      struct wl_buffer *buffer =
+         wl_shm_pool_create_buffer(pool, 0, chain->extent.width,
+                                   chain->extent.height,
+                                   image->base.row_pitches[0],
+                                   chain->shm_format);
+      loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+      wl_shm_pool_destroy(pool);
+      break;
+   }
+#endif
+
    case WSI_WL_BUFFER_NATIVE: {
       assert(display->wl_dmabuf);
 
@@ -3438,6 +3492,10 @@ wsi_wl_swapchain_destroy(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
 
+#ifdef __HAIKU__
+   wsi_haiku_direct_destroy(chain->base.haiku_direct);
+   chain->base.haiku_direct = NULL;
+#endif
    wsi_wl_swapchain_images_free(chain);
    wsi_wl_swapchain_chain_free(chain, pAllocator);
 
@@ -3621,6 +3679,12 @@ wsi_wl_surface_create_swapchain_shm(VkIcdSurfaceBase *icd_surface,
           !(WSI_DEBUG & WSI_DEBUG_NOSHM)) {
          buffer_type = WSI_WL_BUFFER_GPU_SHM;
          cpu_image_params.alloc_shm = wsi_wl_alloc_image_shm;
+#ifdef __HAIKU__
+      } else if (!wsi_device->sw && wsi_wl_surface->display->haiku_shm_area &&
+                 !(WSI_DEBUG & WSI_DEBUG_NOSHM)) {
+         /* the in-process server draws from the blit's own buffer */
+         buffer_type = WSI_WL_BUFFER_HAIKU_AREA;
+#endif
       } else {
          buffer_type = WSI_WL_BUFFER_SHM_MEMCPY;
       }
@@ -3758,6 +3822,22 @@ wsi_wl_surface_create_swapchain_shm(VkIcdSurfaceBase *icd_surface,
          goto fail_free_wl_images;
       chain->images[i].busy = false;
    }
+
+#ifdef __HAIKU__
+   /* Opaque frames of the server's own format go straight into the screen
+    * where the window can be seen whole enough (wsi_common_haiku_direct.c). */
+   if (buffer_type == WSI_WL_BUFFER_HAIKU_AREA && !alpha &&
+       (chain->vk_format == VK_FORMAT_B8G8R8A8_UNORM ||
+        chain->vk_format == VK_FORMAT_B8G8R8A8_SRGB)) {
+      wsi_haiku_direct_create(&chain->base,
+                              wsi_wl_surface->display->wl_display,
+                              wl_proxy_get_id((struct wl_proxy *)
+                                              wsi_wl_surface->base.surface),
+                              chain->extent.width, chain->extent.height,
+                              chain->images[0].base.row_pitches[0],
+                              &chain->base.haiku_direct);
+   }
+#endif
 
    chain->present_ids.valid_refresh_nsec = false;
    chain->present_ids.refresh_nsec = 0;

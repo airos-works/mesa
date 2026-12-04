@@ -266,7 +266,44 @@ struct wsi_swapchain {
                             VkPresentModeKHR mode);
    void (*set_hdr_metadata)(struct wsi_swapchain *swap_chain,
                             const VkHdrMetadataEXT* pMetadata);
+
+#ifdef __HAIKU__
+   /* Frames into the screen by the GPU (wsi_common_haiku_direct.c) */
+   struct wsi_haiku_direct *haiku_direct;
+#endif
 };
+
+#ifdef __HAIKU__
+/* wsi_common_haiku_direct.c: a Wayland swapchain's frames put straight into
+ * the screen by the GPU, where the in-process server says they may go
+ * (haiku_wl_direct.h). */
+struct wsi_haiku_direct;
+
+/* For a swapchain of CPU images blitted into host memory (image->blit.buffer)
+ * presenting to the surface surface_id of the client display wl_display. */
+VkResult
+wsi_haiku_direct_create(struct wsi_swapchain *chain, void *wl_display,
+                        uint32_t surface_id, uint32_t width, uint32_t height,
+                        uint32_t row_pitch, struct wsi_haiku_direct **out);
+void
+wsi_haiku_direct_destroy(struct wsi_haiku_direct *direct);
+
+/* Before a present's submission: whether the image goes into the screen
+ * too; then *cmd is to be submitted after the image's blit, and the window
+ * is held where it is until wsi_haiku_direct_submitted(). */
+bool
+wsi_haiku_direct_begin(struct wsi_haiku_direct *direct,
+                       struct wsi_image *image, uint32_t image_index,
+                       uint32_t queue_family_index,
+                       VkCommandBufferSubmitInfo *cmd);
+/* After the submission (submitted: whether it went to the GPU). */
+void
+wsi_haiku_direct_submitted(struct wsi_haiku_direct *direct, bool submitted);
+/* After the present: waits for the submission's fence if a copy is on its
+ * way, then tells the server the copies are done. */
+void
+wsi_haiku_direct_done(struct wsi_haiku_direct *direct, VkFence fence);
+#endif
 
 bool
 wsi_device_matches_drm_fd(VkPhysicalDevice pdevice, int drm_fd);

@@ -53,6 +53,18 @@ struct driOptionCache;
 
 #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
 
+#ifdef __HAIKU__
+/* The screen's frame buffer (wsi_device::haiku_frame_buffer_memory) */
+struct wsi_haiku_frame_buffer {
+   uint64_t size;          /* of the memory */
+   uint64_t offset;        /* of the first pixel in it */
+   uint32_t width, height; /* in pixels */
+   uint32_t bytes_per_row;
+   uint32_t depth;         /* 30: B_RGB30 (10 bits each of B, G, R from bit 0),
+                            * 32: B_RGB32 */
+};
+#endif
+
 struct wsi_device {
    /* Allocator for the instance */
    VkAllocationCallbacks instance_alloc;
@@ -75,6 +87,15 @@ struct wsi_device {
     * (wsi_common_wayland.c) */
    bool wl_gpu_shm_import;
    bool wl_gpu_shm_refused;
+#ifdef __HAIKU__
+   /* Haiku: the screen's frame buffer as device memory, which a direct
+    * window's frames are copied into by the GPU (wsi_common_haiku_direct.c,
+    * with the in-process Wayland server's haiku_wl_direct.h). NULL where the
+    * driver has none (only honeykrisp on apple_agx does). */
+   VkResult (*haiku_frame_buffer_memory)(VkDevice device,
+                                         struct wsi_haiku_frame_buffer *info,
+                                         VkDeviceMemory *memory);
+#endif
    bool has_timeline_semaphore;
 
    /** Indicates if wsi_image_create_info::scanout is supported
@@ -236,6 +257,18 @@ struct wsi_device {
    WSI_CB(MapMemory);
    WSI_CB(UnmapMemory);
    WSI_CB(WaitSemaphores);
+#ifdef __HAIKU__
+   /* wsi_common_haiku_direct.c */
+   WSI_CB(CmdBindPipeline);
+   WSI_CB(CmdDispatch);
+   WSI_CB(CmdPushConstants);
+   WSI_CB(CreateComputePipelines);
+   WSI_CB(CreatePipelineLayout);
+   WSI_CB(DestroyPipeline);
+   WSI_CB(DestroyPipelineLayout);
+   WSI_CB(GetBufferDeviceAddress);
+   WSI_CB(ResetCommandBuffer);
+#endif
 #undef WSI_CB
 
     struct wsi_interface *                  wsi[VK_ICD_WSI_PLATFORM_MAX];

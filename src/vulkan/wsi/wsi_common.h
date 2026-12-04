@@ -93,6 +93,7 @@ struct wsi_device {
     * with the in-process Wayland server's haiku_wl_direct.h). NULL where the
     * driver has none (only honeykrisp on apple_agx does). */
    VkResult (*haiku_frame_buffer_memory)(VkDevice device,
+                                         const VkAllocationCallbacks *alloc,
                                          struct wsi_haiku_frame_buffer *info,
                                          VkDeviceMemory *memory);
 #endif

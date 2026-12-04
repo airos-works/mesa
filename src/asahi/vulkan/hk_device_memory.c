@@ -168,6 +168,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
  * it is never mapped for the processor here, nor freed. */
 VkResult
 hk_haiku_frame_buffer_memory(VkDevice device,
+                             const VkAllocationCallbacks *pAllocator,
                              struct wsi_haiku_frame_buffer *info,
                              VkDeviceMemory *pMem)
 {
@@ -194,7 +195,7 @@ hk_haiku_frame_buffer_memory(VkDevice device,
       .memoryTypeIndex = type_index,
    };
    struct hk_device_memory *mem =
-      vk_device_memory_create(&dev->vk, &alloc_info, NULL, sizeof(*mem));
+      vk_device_memory_create(&dev->vk, &alloc_info, pAllocator, sizeof(*mem));
    if (mem == NULL) {
       agx_bo_unreference(&dev->dev, bo);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);

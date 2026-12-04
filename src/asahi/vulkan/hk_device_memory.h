@@ -30,6 +30,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
 #ifdef __HAIKU__
 struct wsi_haiku_frame_buffer;
 VkResult hk_haiku_frame_buffer_memory(VkDevice device,
+                                      const VkAllocationCallbacks *pAllocator,
                                       struct wsi_haiku_frame_buffer *info,
                                       VkDeviceMemory *pMem);
 #endif

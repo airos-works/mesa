@@ -609,7 +609,8 @@ acquire_front(struct wsi_haiku_direct *direct)
 
    const struct wsi_device *wsi = direct->wsi;
    struct wsi_haiku_frame_buffer *fb = &direct->front;
-   VkResult result = wsi->haiku_frame_buffer_memory(direct->device, fb,
+   VkResult result = wsi->haiku_frame_buffer_memory(direct->device,
+                                                    direct->alloc, fb,
                                                     &direct->front_memory);
    if (result == VK_SUCCESS
        && (fb->width == 0 || fb->height == 0
@@ -833,10 +834,9 @@ wsi_haiku_direct_begin(struct wsi_haiku_direct *direct,
          fprintf(stderr, "wsi haiku direct: surface %u attached\n",
                  direct->surface_id);
    }
-   if (!acquire_front(direct)
-       || !prepare_image(direct, image, image_index, queue_family_index))
-      return false;
-
+   /* Asked at every present once attached, whatever follows: the server
+    * draws a commit again only after a present that did not go into the
+    * screen says so (presented() or a refused target()). */
    struct haiku_wl_direct_target target;
    if (!direct->api->target(direct->handle, direct->width, direct->height,
                             &target)) {
@@ -845,7 +845,9 @@ wsi_haiku_direct_begin(struct wsi_haiku_direct *direct,
    }
    /* the window is held from here to presented() */
    uint32_t total_groups = 0;
-   if (target.front_bytes_per_row == direct->front.bytes_per_row)
+   if (acquire_front(direct)
+       && prepare_image(direct, image, image_index, queue_family_index)
+       && target.front_bytes_per_row == direct->front.bytes_per_row)
       total_groups = fill_params(direct, image_index, &target);
    if (total_groups == 0 || !record(direct, image_index, total_groups)) {
       direct->api->presented(direct->handle, HAIKU_WL_DIRECT_NOT_PRESENTED);

@@ -19,6 +19,7 @@
 #include <GLView.h>
 #include <Screen.h>
 #include <Window.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -644,10 +645,28 @@ ZinkRenderer::CopyPixelsIn(BBitmap *bitmap, BPoint location)
 }
 
 
+// Whether app_server composites the desktop from a buffer per window (air/OS;
+// the answer holds for as long as app_server runs). What a direct window is
+// connected to then is a buffer of its own, not the screen: a frame sent to
+// the screen would be painted over at the next blank or cover what is in front
+// of the window. Drawn as a bitmap the frame goes into the window like
+// everything else, by the GPU where that is faster.
+static bool
+composited_desktop()
+{
+	typedef bool (*CompositedFunction)();
+	static const CompositedFunction compositedFunction
+		= (CompositedFunction)dlsym(RTLD_DEFAULT, "is_composited_desktop");
+	static const bool composited
+		= compositedFunction != NULL && compositedFunction();
+	return composited;
+}
+
+
 void
 ZinkRenderer::EnableDirectMode(bool enabled)
 {
-	fDirectModeEnabled = enabled;
+	fDirectModeEnabled = enabled && !composited_desktop();
 }
 
 
@@ -777,7 +796,7 @@ ZinkRenderer::FrameResized(float width, float height)
 	// connects the window again before SetFlags returns, which comes back
 	// here through DirectConnected on another thread.
 	BDirectWindow* window = dynamic_cast<BDirectWindow*>(view->Window());
-	if (window != NULL && !fAskedForDevicePixels) {
+	if (window != NULL && !fAskedForDevicePixels && !composited_desktop()) {
 		fAskedForDevicePixels = true;
 		fDirectWindow = window;
 		if (getenv("HGL_NO_DEVICE_PIXELS") == NULL

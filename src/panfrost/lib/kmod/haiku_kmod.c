@@ -43,6 +43,7 @@ struct haiku_dev {
    struct pan_haiku_properties props;
    struct drm_panthor_csif_info csif;
    uint32_t bootstrap_vm, bootstrap_queue;
+   bool bootstrap_claimed;
    simple_mtx_t lock;
    struct haiku_object groups[HAIKU_MAX_GROUPS], heaps[HAIKU_MAX_HEAPS];
 };
@@ -55,18 +56,11 @@ static void log_failure(const char *operation, int result)
    if (result) mesa_loge("Haiku CSF %s failed (errno=%d)", operation, errno);
 }
 
-struct pan_kmod_dev *
-haiku_kmod_dev_create(int fd, uint32_t flags,
-                     const struct pan_kmod_allocator *allocator)
+/* The runtime stops when the last queue closes, including between
+ * contexts of a live device. Join first, and reload only on ENOENT.
+ */
+static int create_queue(int fd, uint32_t vm, uint32_t *queue)
 {
-   if (flags & ~PAN_KMOD_DEV_FLAG_OWNS_FD) {
-      errno = EINVAL;
-      return NULL;
-   }
-   if (pan_haiku_check_client(fd)) return NULL;
-   struct haiku_dev *dev = pan_kmod_alloc(allocator, sizeof(*dev));
-   if (!dev) { errno = ENOMEM; return NULL; }
-   if (pan_haiku_vm_create(fd, 0, &dev->bootstrap_vm)) goto fail_free;
    const char *firmware = getenv("HAIKU_CSF_FIRMWARE");
    if (!firmware || !*firmware) {
       /* Packaged, non-packaged, then per-user firmware locations. */
@@ -83,8 +77,22 @@ haiku_kmod_dev_create(int fd, uint32_t flags,
          }
       }
    }
-   if (pan_haiku_queue_create_with_file(fd, dev->bootstrap_vm, firmware,
-                                      &dev->bootstrap_queue)) goto fail_vm;
+   return pan_haiku_queue_create_with_file(fd, vm, firmware, queue);
+}
+
+struct pan_kmod_dev *
+haiku_kmod_dev_create(int fd, uint32_t flags,
+                     const struct pan_kmod_allocator *allocator)
+{
+   if (flags & ~PAN_KMOD_DEV_FLAG_OWNS_FD) {
+      errno = EINVAL;
+      return NULL;
+   }
+   if (pan_haiku_check_client(fd)) return NULL;
+   struct haiku_dev *dev = pan_kmod_alloc(allocator, sizeof(*dev));
+   if (!dev) { errno = ENOMEM; return NULL; }
+   if (pan_haiku_vm_create(fd, 0, &dev->bootstrap_vm)) goto fail_free;
+   if (create_queue(fd, dev->bootstrap_vm, &dev->bootstrap_queue)) goto fail_vm;
    if (pan_haiku_queue_properties(fd, dev->bootstrap_queue, &dev->props)) goto fail_queue;
    /* This backend currently targets the native arch10 runtime. Refuse other
     * architectures instead of entering one of Mesa's DRM-only JM paths.
@@ -137,8 +145,10 @@ static void haiku_dev_destroy(struct pan_kmod_dev *base)
       if (dev->heaps[i].handle)
          log_failure("heap destroy", pan_haiku_heap_destroy(base->fd, dev->heaps[i].vm,
                                                           dev->heaps[i].handle));
-   log_failure("bootstrap queue destroy", pan_haiku_queue_destroy(base->fd, dev->bootstrap_queue));
-   log_failure("bootstrap VM destroy", pan_haiku_vm_destroy(base->fd, dev->bootstrap_vm));
+   if (dev->bootstrap_queue)
+      log_failure("bootstrap queue destroy", pan_haiku_queue_destroy(base->fd, dev->bootstrap_queue));
+   if (dev->bootstrap_vm)
+      log_failure("bootstrap VM destroy", pan_haiku_vm_destroy(base->fd, dev->bootstrap_vm));
    simple_mtx_destroy(&dev->lock);
    pan_kmod_dev_cleanup(base);
    pan_kmod_free(base->allocator, dev);
@@ -303,11 +313,23 @@ static struct pan_kmod_vm *haiku_vm_create(struct pan_kmod_dev *dev, uint32_t fl
    }
    struct haiku_vm *vm = pan_kmod_dev_alloc(dev, sizeof(*vm));
    if (!vm) { errno = ENOMEM; return NULL; }
-   uint32_t handle;
-   if (pan_haiku_vm_create(dev->fd, start + range, &handle)) goto fail;
-   if (pan_haiku_sync_create(dev->fd, 1, &vm->sync_handle)) {
+   if (pan_haiku_sync_create(dev->fd, 1, &vm->sync_handle)) goto fail;
+
+   /* A zero limit at probe time selects the kernel's full user VA range.
+    * Only the first VM requesting that exact limit can adopt this VM.
+    * The first submission acquires the current mapping generation.
+    */
+   struct haiku_dev *d = container_of(dev, struct haiku_dev, base);
+   uint32_t handle = 0;
+   simple_mtx_lock(&d->lock);
+   if (d->bootstrap_vm && !d->bootstrap_claimed && start + range == d->props.user_va_limit) {
+      d->bootstrap_claimed = true;
+      handle = d->bootstrap_vm;
+   }
+   simple_mtx_unlock(&d->lock);
+   if (!handle && pan_haiku_vm_create(dev->fd, start + range, &handle)) {
       int error = errno;
-      log_failure("VM destroy", pan_haiku_vm_destroy(dev->fd, handle));
+      log_failure("VM sync destroy", pan_haiku_sync_destroy(dev->fd, vm->sync_handle));
       errno = error;
       goto fail;
    }
@@ -325,6 +347,17 @@ fail:
 static void haiku_vm_destroy(struct pan_kmod_vm *base)
 {
    struct haiku_vm *vm = container_of(base, struct haiku_vm, base);
+   struct haiku_dev *dev = container_of(base->dev, struct haiku_dev, base);
+   simple_mtx_lock(&dev->lock);
+   if (dev->bootstrap_vm == base->handle) {
+      /* The VM may be destroyed before its first group is created. */
+      if (dev->bootstrap_queue)
+         log_failure("bootstrap queue destroy",
+                     pan_haiku_queue_destroy(base->dev->fd, dev->bootstrap_queue));
+      dev->bootstrap_queue = 0;
+      dev->bootstrap_vm = 0;
+   }
+   simple_mtx_unlock(&dev->lock);
    log_failure("VM destroy", pan_haiku_vm_destroy(base->dev->fd, base->handle));
    log_failure("VM sync destroy", pan_haiku_sync_destroy(base->dev->fd, vm->sync_handle));
    simple_mtx_destroy(&vm->map_lock);
@@ -522,8 +555,21 @@ int haiku_kmod_group_create(struct pan_kmod_dev *base, struct drm_panthor_group_
        || queue->pad[0] || queue->pad[1] || queue->pad[2]) return fail(ENOTSUP);
    simple_mtx_lock(&dev->lock);
    struct haiku_object *slot = find_object(dev->groups, HAIKU_MAX_GROUPS, 0);
-   uint32_t handle;
-   int ret = slot ? pan_haiku_queue_create(base->fd, req->vm_id, NULL, 0, &handle) : fail(ENOSPC);
+   uint32_t handle = 0;
+   if (slot && dev->bootstrap_queue && dev->bootstrap_claimed && dev->bootstrap_vm == req->vm_id) {
+      /* The probe queue has never executed a job. Transfer it once, only
+       * to its own VM, and never hand out a queue lost since the probe.
+       */
+      struct pan_haiku_queue_state state;
+      if (!pan_haiku_queue_info(base->fd, dev->bootstrap_queue, &state)
+          && state.vm == req->vm_id && state.state == 1 && !state.submitted)
+         handle = dev->bootstrap_queue;
+      else
+         log_failure("stale probe queue destroy",
+                     pan_haiku_queue_destroy(base->fd, dev->bootstrap_queue));
+      dev->bootstrap_queue = 0;
+   }
+   int ret = !slot ? fail(ENOSPC) : handle ? 0 : create_queue(base->fd, req->vm_id, &handle);
    if (!ret) {
       *slot = (struct haiku_object) { handle, req->vm_id };
       req->group_handle = handle;
